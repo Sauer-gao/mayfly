@@ -17,7 +17,10 @@ const MOST_LOG: usize = 64 * 1024;
 pub enum Phase {
     Starting,
     /// It waits: for its first event, or in the snapshot protocol's `/restore/next`.
-    Settled { restores: bool, took: Duration },
+    Settled {
+        restores: bool,
+        took: Duration,
+    },
     Failed(Failure),
 }
 
@@ -63,10 +66,7 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A failure in the shape Lambda gives its own.
 pub fn failure(kind: &str, message: impl Into<String>) -> Failure {
     let body = serde_json::json!({ "errorType": kind, "errorMessage": message.into() });
-    Failure {
-        kind: kind.to_owned(),
-        body: body.to_string().into_bytes(),
-    }
+    Failure { kind: kind.to_owned(), body: body.to_string().into_bytes() }
 }
 
 impl Inside {

@@ -15,8 +15,8 @@ use prost::Message;
 use serde::Serialize;
 use tokio_stream::StreamExt;
 use virtax::{
-    Arrival, Bytes as Memory, Client, DiskId, DiskState, MachineId, Net, NetworkId, PointId, PointState,
-    RemoveDisks, Size, UsesService,
+    Arrival, Bytes as Memory, Client, DiskId, DiskState, MachineId, Net, NetworkId, PointId,
+    PointState, RemoveDisks, Size, UsesService,
 };
 
 /// The label every machine, disk and point of mayfly's carries, and what it is for.
@@ -64,6 +64,40 @@ fn other(what: impl Into<String>) -> Problem {
     Problem::Other(what.into())
 }
 
+/// Where a function's program starts: before its point is taken, or in every fork of it.
+///
+/// Started before, a fork has nothing left to do but answer. It also has everything else the program had then: the state
+/// of a random number generator in its memory too, which gives the same numbers in every fork. A program that starts in
+/// its fork shares nothing but the machine's own start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Starts {
+    #[default]
+    BeforePoint,
+    InFork,
+}
+
+impl std::str::FromStr for Starts {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "before-point" => Ok(Self::BeforePoint),
+            "in-fork" => Ok(Self::InFork),
+            _ => Err(format!("{text:?} is neither before-point nor in-fork")),
+        }
+    }
+}
+
+impl fmt::Display for Starts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BeforePoint => "before-point",
+            Self::InFork => "in-fork",
+        })
+    }
+}
+
 /// What a function is made of.
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
@@ -80,6 +114,7 @@ pub struct Spec {
     /// How many forks wait for a request that has not come yet.
     pub standby: usize,
     pub network: Option<NetworkId>,
+    pub starts: Starts,
     /// What AWS's API calls it, given back as it came.
     pub runtime: String,
     pub handler: String,
@@ -102,6 +137,7 @@ pub struct Function {
     pub memory_mib: u64,
     pub timeout_ms: u64,
     pub standby: usize,
+    pub starts: Starts,
     /// How long its program took to start: what every request after the first is spared.
     pub init_micros: u64,
     #[serde(skip)]
@@ -128,7 +164,11 @@ impl Function {
                 virtax::EnvValue::Text(text) => Some(text.clone()),
                 _ => None,
             };
-            let vars = inside.environment.env.iter();
+            // The machine has the image's variables and Lambda's too. The function's own are the ones it was given.
+            let own = label("mayfly-env");
+            let own: Vec<_> = own.split(' ').collect();
+            let vars =
+                inside.environment.env.iter().filter(|(name, _)| own.contains(&name.as_str()));
             vars.filter_map(|(name, value)| Some((name.clone(), text(value)?))).collect()
         });
         Some(Self {
@@ -142,6 +182,7 @@ impl Function {
             memory_mib: label("mayfly-memory").parse().ok()?,
             timeout_ms: label("mayfly-timeout").parse().ok()?,
             standby: label("mayfly-standby").parse().ok()?,
+            starts: label("mayfly-starts").parse().ok()?,
             init_micros: label("mayfly-init").parse().unwrap_or_default(),
             made: point.made,
             env: env.unwrap_or_default(),
@@ -158,8 +199,11 @@ pub fn arn(name: &str) -> String {
 #[derive(Debug)]
 pub struct Fork {
     pub machine: MachineId,
-    /// From the request for a disk until the machine ran.
-    pub took: Duration,
+    /// What the copy of the function's disk took, and then the machine's start from the point.
+    pub disk: Duration,
+    pub start: Duration,
+    /// What the function's program took to start, when it starts in its fork.
+    pub init: Duration,
 }
 
 /// What came of one request.
@@ -307,25 +351,11 @@ impl Functions {
         made: &mut Made,
     ) -> Result<virtax::Point, Problem> {
         let began = Instant::now();
-        let mut code: Vec<_> = spec.zip.chunks(CHUNK).map(|part| part.to_vec()).collect();
-        if code.is_empty() {
-            code.push(Vec::new());
-        }
-        let code = code.into_iter().map(|zip| BeginRequest { zip }.encode_to_vec());
-        let _: BeginAnswer = self.one(machine, BEGIN, code.collect()).await?;
+        let hold = spec.starts == Starts::InFork;
+        self.begin(machine, &spec.zip, hold).await?;
         made.code_ms = since(began);
-        let ready = self.one(machine, READY, vec![ReadyRequest {}.encode_to_vec()]);
-        let ready: ReadyAnswer = match tokio::time::timeout(MOST_INIT, ready).await {
-            Ok(ready) => ready?,
-            Err(_) => {
-                let secs = MOST_INIT.as_secs();
-                return Err(other(format!("the function did not ask for work within {secs} s")));
-            }
-        };
-        if let Some(failure) = ready.failure {
-            return Err(Problem::Function(failure));
-        }
-        made.init_ms = ready.init_micros / 1000;
+        let init = if hold { Duration::ZERO } else { self.ready(machine).await? };
+        made.init_ms = init.as_millis() as u64;
         let began = Instant::now();
         let labels = [
             (ROLE, FUNCTION.to_owned()),
@@ -337,7 +367,9 @@ impl Functions {
             ("mayfly-memory", spec.memory_mib.to_string()),
             ("mayfly-timeout", spec.timeout.as_millis().to_string()),
             ("mayfly-standby", spec.standby.to_string()),
-            ("mayfly-init", ready.init_micros.to_string()),
+            ("mayfly-starts", spec.starts.to_string()),
+            ("mayfly-init", init.as_micros().to_string()),
+            ("mayfly-env", spec.env.keys().cloned().collect::<Vec<_>>().join(" ")),
         ];
         let mut capture = self.client.machine(machine).capture().name(name);
         for (key, value) in labels {
@@ -351,12 +383,37 @@ impl Functions {
         }
     }
 
+    async fn begin(&self, machine: &MachineId, zip: &[u8], hold: bool) -> Result<(), Problem> {
+        let mut code: Vec<_> = zip.chunks(CHUNK).map(|part| part.to_vec()).collect();
+        if code.is_empty() {
+            code.push(Vec::new());
+        }
+        let code = code.into_iter().map(|zip| BeginRequest { zip, hold }.encode_to_vec());
+        let _: BeginAnswer = self.one(machine, BEGIN, code.collect()).await?;
+        Ok(())
+    }
+
+    /// Waits until the function asks for its first event, and says how long its program took to get there.
+    async fn ready(&self, machine: &MachineId) -> Result<Duration, Problem> {
+        let ready = self.one(machine, READY, vec![ReadyRequest {}.encode_to_vec()]);
+        let Ok(ready) = tokio::time::timeout(MOST_INIT, ready).await else {
+            let secs = MOST_INIT.as_secs();
+            return Err(other(format!("the function did not ask for work within {secs} s")));
+        };
+        let ready: ReadyAnswer = ready?;
+        match ready.failure {
+            Some(failure) => Err(Problem::Function(failure)),
+            None => Ok(Duration::from_micros(ready.init_micros)),
+        }
+    }
+
     /// A machine that carries on from the function's point.
     pub async fn fork(&self, function: &Function) -> Result<Fork, Problem> {
         let began = Instant::now();
         let name = format!("mayfly-{}-{}-fork", function.name, function.version);
         let copy = self.client.disk(&function.boot).copy().name(&name).label(ROLE, FORK);
         let boot = in_time("copying the function's disk", copy.wait()).await?;
+        let disk = began.elapsed();
         let mut create = self
             .client
             .machines()
@@ -374,7 +431,24 @@ impl Functions {
                 return Err(problem);
             }
         };
-        Ok(Fork { machine: machine.id, took: began.elapsed() })
+        let start = began.elapsed() - disk;
+        let mut fork = Fork { machine: machine.id, disk, start, init: Duration::ZERO };
+        if function.starts == Starts::InFork {
+            let began = Instant::now();
+            let begun = async {
+                self.begin(&fork.machine, &[], false).await?;
+                self.ready(&fork.machine).await
+            };
+            match begun.await {
+                // One that fails to start tells whoever sends it an event, as Lambda does.
+                Ok(_) | Err(Problem::Function(_)) => fork.init = began.elapsed(),
+                Err(problem) => {
+                    self.discard(&fork.machine).await?;
+                    return Err(problem);
+                }
+            }
+        }
+        Ok(fork)
     }
 
     /// Gives a fork its one request.
@@ -422,12 +496,14 @@ impl Functions {
     /// Removes the machines and disks a daemon left behind when it was stopped at its work.
     pub async fn sweep(&self) -> Result<usize, Problem> {
         let mut swept = 0;
-        for machine in self.client.machines().list().label(ROLE, FORK).await? {
-            self.discard(&machine.id).await?;
-            swept += 1;
-        }
-        for disk in self.client.disks().list().label(ROLE, FORK).unused().await? {
-            self.client.disk(&disk.id).remove().await?;
+        for role in [FORK, BUILD] {
+            for machine in self.client.machines().list().label(ROLE, role).await? {
+                self.discard(&machine.id).await?;
+                swept += 1;
+            }
+            for disk in self.client.disks().list().label(ROLE, role).unused().await? {
+                self.client.disk(&disk.id).remove().await?;
+            }
         }
         Ok(swept)
     }

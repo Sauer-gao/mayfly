@@ -92,9 +92,9 @@ pub fn check(
     let key = hmac(format!("AWS4{}", keys.secret).as_bytes(), date);
     let key = hmac(&hmac(&hmac(&key, region), service), "aws4_request");
     let given = unhex(signature).ok_or("The signature is not hexadecimal")?;
-    mac(&key, &message)
-        .verify_slice(&given)
-        .map_err(|_| "The request signature we calculated does not match the signature you provided.")
+    mac(&key, &message).verify_slice(&given).map_err(
+        |_| "The request signature we calculated does not match the signature you provided.",
+    )
 }
 
 /// The path as it was sent, encoded once more, as every service but S3 has it.
@@ -127,7 +127,12 @@ mod tests {
     // AWS's own test suite for Signature Version 4, get-vanilla, get-vanilla-query-order-key-case and post-vanilla.
     const KEYS: (&str, &str) = ("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY");
 
-    fn try_it(method: Method, uri: &str, signature: &str, now: OffsetDateTime) -> Result<(), &'static str> {
+    fn try_it(
+        method: Method,
+        uri: &str,
+        signature: &str,
+        now: OffsetDateTime,
+    ) -> Result<(), &'static str> {
         let keys = Keys { access: KEYS.0.into(), secret: KEYS.1.into() };
         let mut headers = HeaderMap::new();
         headers.insert("host", "example.amazonaws.com".parse().unwrap());

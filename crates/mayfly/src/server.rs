@@ -25,7 +25,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use virtax::NetworkId;
 
-use crate::functions::{Function, Spec, arn};
+use crate::functions::{Function, Spec, Starts, arn};
 use crate::pool::{Making, Pool, Refused, Reply};
 use crate::{sigv4, urls};
 
@@ -180,6 +180,9 @@ struct Create {
 /// The tag that says how many forks of a function wait ahead of requests.
 const STANDBY: &str = "mayfly:standby";
 
+/// The tag that says where a function's program starts: before-point, which is the default, or in-fork.
+const STARTS: &str = "mayfly:starts";
+
 /// The image AWS publishes for a runtime of Lambda's.
 fn base_image(runtime: &str) -> Option<String> {
     let (language, version) = match runtime.strip_suffix(".x").unwrap_or(runtime) {
@@ -204,8 +207,9 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     let (image, zip) = match (asks.code.image_uri, asks.code.zip_file) {
         (Some(image), None) => (image, Vec::new()),
         (None, Some(zip)) => {
-            let image = base_image(&asks.runtime)
-                .ok_or_else(|| format!("mayfly knows no image for the runtime {:?}", asks.runtime))?;
+            let image = base_image(&asks.runtime).ok_or_else(|| {
+                format!("mayfly knows no image for the runtime {:?}", asks.runtime)
+            })?;
             (image, unzip(&zip)?)
         }
         _ => return Err("Code is either a ZipFile or an ImageUri".into()),
@@ -217,6 +221,8 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     }
     let standby = asks.tags.get(STANDBY).map_or(Ok(0), |tag| tag.parse());
     let standby = standby.map_err(|_| format!("the tag {STANDBY} is a number"))?;
+    let starts = asks.tags.get(STARTS).map_or(Ok(Starts::default()), |tag| tag.parse());
+    let starts = starts.map_err(|why| format!("the tag {STARTS}: {why}"))?;
     let command = match asks.image_config.command {
         command if command.is_empty() && !zip.is_empty() => vec![asks.handler.clone()],
         command => command,
@@ -234,6 +240,7 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
         timeout: Duration::from_secs(timeout),
         standby,
         network,
+        starts,
         runtime: asks.runtime,
         handler: asks.handler,
     })
@@ -324,7 +331,6 @@ async fn update_code(State(daemon): Shared, Path(name): Path<String>, body: Byte
         Ok(code) => code,
         Err(error) => return invalid(&format!("Could not parse request body: {error}")),
     };
-    let ours = |name: &str| !(name.starts_with("AWS_") || name.starts_with("LAMBDA_"));
     let asks = Create {
         function_name: old.name.clone(),
         runtime: old.runtime.clone(),
@@ -332,10 +338,12 @@ async fn update_code(State(daemon): Shared, Path(name): Path<String>, body: Byte
         code,
         timeout: Some(old.timeout_ms / 1000),
         memory_size: Some(old.memory_mib),
-        environment: Environment {
-            variables: old.env.clone().into_iter().filter(|(name, _)| ours(name)).collect(),
-        },
-        tags: [(STANDBY.to_owned(), old.standby.to_string())].into(),
+        environment: Environment { variables: old.env.clone() },
+        tags: [
+            (STANDBY.to_owned(), old.standby.to_string()),
+            (STARTS.to_owned(), old.starts.to_string()),
+        ]
+        .into(),
         ..Create::default()
     };
     match spec(asks, daemon.settings.network.clone()) {
@@ -374,6 +382,7 @@ async fn describe(State(daemon): Shared, Path(name): Path<String>) -> Response {
         answer["Mayfly"] = json!({
             "Point": function.point.to_string(),
             "InitMicros": function.init_micros,
+            "Starts": function.starts,
             "Standby": function.standby,
             "Waiting": daemon.pool.waiting(name),
         });
@@ -404,7 +413,7 @@ pub fn log(id: &str, reply: &Reply) -> String {
         ms.ceil(),
         function.memory_mib,
         end.memory_used / (1024 * 1024),
-        reply.waited.as_secs_f64() * 1000.0,
+        reply.waited().as_secs_f64() * 1000.0,
     )
 }
 
@@ -456,18 +465,21 @@ async fn invoke(
     }
     if says("x-amz-invocation-type", "Event") {
         if daemon.pool.get(&name).is_none() {
-            return refused(&name, daemon.pool.making(&name).map_or(Refused::NoSuchFunction, Refused::NotReady));
+            return refused(
+                &name,
+                daemon.pool.making(&name).map_or(Refused::NoSuchFunction, Refused::NotReady),
+            );
         }
         let accepted = (StatusCode::ACCEPTED, [("x-amzn-requestid", id.clone())]).into_response();
         tokio::spawn(async move {
-            match daemon.pool.invoke(&name, start, &payload).await {
+            match daemon.pool.invoke(name.clone(), start, payload).await {
                 Ok(reply) => print!("{}", log(&id, &reply)),
                 Err(why) => _ = refused(&name, why),
             }
         });
         return accepted;
     }
-    let reply = match daemon.pool.invoke(&name, start, &payload).await {
+    let reply = match daemon.pool.invoke(name.clone(), start, payload).await {
         Ok(reply) => reply,
         Err(why) => return refused(&name, why),
     };
@@ -480,8 +492,9 @@ async fn invoke(
     set("content-type", "application/json".to_owned());
     set("x-amzn-requestid", id.clone());
     set("x-amz-executed-version", reply.function.version.to_string());
-    set("x-mayfly-restore-us", reply.waited.as_micros().to_string());
-    set("x-mayfly-function-us", reply.answer.end.micros.to_string());
+    for (name, micros) in reply.times() {
+        set(name, micros.to_string());
+    }
     if says("x-amz-log-type", "Tail") {
         let log = log(&id, &reply).into_bytes();
         let tail = &log[log.len().saturating_sub(MOST_TAIL)..];

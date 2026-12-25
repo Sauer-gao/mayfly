@@ -41,7 +41,9 @@ async fn reach(socket: PathBuf) -> Channel {
     };
     let endpoint = Endpoint::from_static("http://machine");
     for _ in 0..200 {
-        if let Ok(channel) = endpoint.connect_with_connector(tower::service_fn(connect.clone())).await {
+        if let Ok(channel) =
+            endpoint.connect_with_connector(tower::service_fn(connect.clone())).await
+        {
             return channel;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -62,16 +64,23 @@ impl Machine {
             command.env("TMP", &dir).env("LAMBDA_TASK_ROOT", dir.join("task"));
             command.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap()
         };
-        let parent = start(Command::new(PROGRAM).args(["run", "--", "sh"]).arg(dir.join("bootstrap")));
+        let parent =
+            start(Command::new(PROGRAM).args(["run", "--", "sh"]).arg(dir.join("bootstrap")));
         let service = start(Command::new(PROGRAM).arg(&socket));
         let channel = reach(socket).await;
         Self { _processes: [service, parent], place: dir, _place: place, channel }
     }
 
     async fn begin(&self, zip: Vec<Vec<u8>>) -> Result<u32, tonic::Status> {
-        let parts = zip.into_iter().map(|zip| BeginRequest { zip });
-        let begun = FunctionClient::new(self.channel.clone()).begin(tokio_stream::iter(parts)).await?;
+        let parts = zip.into_iter().map(|zip| BeginRequest { zip, hold: false });
+        let begun =
+            FunctionClient::new(self.channel.clone()).begin(tokio_stream::iter(parts)).await?;
         Ok(begun.into_inner().files)
+    }
+
+    async fn hold(&self) {
+        let held = [BeginRequest { zip: Vec::new(), hold: true }];
+        FunctionClient::new(self.channel.clone()).begin(tokio_stream::iter(held)).await.unwrap();
     }
 
     async fn ready(&self) -> ReadyAnswer {
@@ -86,7 +95,11 @@ impl Machine {
         machine
     }
 
-    async fn invoke(&self, payload: &[u8], timeout: u64) -> Result<(Vec<u8>, InvokeEnd), tonic::Status> {
+    async fn invoke(
+        &self,
+        payload: &[u8],
+        timeout: u64,
+    ) -> Result<(Vec<u8>, InvokeEnd), tonic::Status> {
         let start = InvokeStart {
             request_id: "the-id".into(),
             timeout_ms: timeout,
@@ -125,13 +138,26 @@ async fn a_function_in_its_machine() {
     waits_to_be_restored().await;
     carries_six_megabytes_and_no_more().await;
     unpacks_its_code().await;
+    starts_only_when_told().await;
+}
+
+async fn starts_only_when_told() {
+    let machine = Machine::boot("next; sleep 60").await;
+    machine.hold().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!machine.place.join("headers").exists());
+    let mut client = FunctionClient::new(machine.channel.clone());
+    let ready = client.ready(ReadyRequest {});
+    assert!(tokio::time::timeout(Duration::from_millis(100), ready).await.is_err());
+    machine.begin(Vec::new()).await.unwrap();
+    assert_eq!(machine.ready().await.failure, None);
 }
 
 async fn answers_its_one_event() {
     let machine = Machine::start(
         r#"echo starting; next
            for i in $(seq 2000); do echo "line $i"; done; echo "to stderr" >&2
-           curl -sS -X POST --data-binary "{\"got\":$(cat "$TMP/event")}" "$api/invocation/$(id)/response"
+           curl -sS -o /dev/null -X POST --data-binary "{\"got\":$(cat "$TMP/event")}" "$api/invocation/$(id)/response"
            next"#,
     )
     .await;
@@ -143,10 +169,13 @@ async fn answers_its_one_event() {
     assert_eq!(end.failure, None);
     // Everything it wrote before it answered is there, and what it wrote while it started is not.
     let log = text(&end.log);
-    assert!(log.starts_with("line 1\n") && log.contains("line 2000\n") && log.contains("to stderr"));
+    assert!(
+        log.starts_with("line 1\n") && log.contains("line 2000\n") && log.contains("to stderr")
+    );
     let headers = std::fs::read_to_string(machine.place.join("headers")).unwrap();
     assert!(headers.contains("lambda-runtime-invoked-function-arn: arn:f"), "{headers}");
-    let deadline = headers.lines().find_map(|l| l.strip_prefix("lambda-runtime-deadline-ms: ")).unwrap();
+    let deadline =
+        headers.lines().find_map(|l| l.strip_prefix("lambda-runtime-deadline-ms: ")).unwrap();
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
     assert!((deadline.trim().parse::<i64>().unwrap() - now).abs() < 5100);
     // It asks for a second event, and there is none for it to have.
@@ -156,7 +185,7 @@ async fn answers_its_one_event() {
 
 async fn says_its_own_errors() {
     let machine = Machine::start(
-        r#"next; curl -sS -X POST -H 'Lambda-Runtime-Function-Error-Type: Bad.Thing' \
+        r#"next; curl -sS -o /dev/null -X POST -H 'Lambda-Runtime-Function-Error-Type: Bad.Thing' \
               -d '{"errorType":"Bad","errorMessage":"no"}' "$api/invocation/$(id)/error"; sleep 60"#,
     )
     .await;
@@ -181,7 +210,10 @@ async fn dies_at_work() {
     let (_, end) = machine.invoke(b"{}", 5000).await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(2));
     let failure = end.failure.unwrap();
-    assert!(text(&failure.body).contains("RequestId: the-id Error: Runtime exited with error: signal 9"));
+    assert!(
+        text(&failure.body)
+            .contains("RequestId: the-id Error: Runtime exited with error: signal 9")
+    );
     assert_eq!(text(&end.log), "last words\n");
 }
 
@@ -197,7 +229,7 @@ async fn runs_out_of_time() {
 async fn waits_to_be_restored() {
     let machine = Machine::start(
         r#"echo before; curl -sS "$api/restore/next"; echo after; next
-           curl -sS -X POST -d 1 "$api/invocation/$(id)/response"; sleep 60"#,
+           curl -sS -o /dev/null -X POST -d 1 "$api/invocation/$(id)/response"; sleep 60"#,
     )
     .await;
     let ready = machine.ready().await;
@@ -213,14 +245,14 @@ async fn waits_to_be_restored() {
 }
 
 async fn carries_six_megabytes_and_no_more() {
-    let echo = r#"next; curl -sS -X POST -H 'Expect:' --data-binary "@$TMP/event" \
+    let echo = r#"next; curl -sS -o /dev/null -X POST -H 'Expect:' --data-binary "@$TMP/event" \
                     "$api/invocation/$(id)/response"; sleep 60"#;
     let machine = Machine::start(echo).await;
     let most = vec![b'7'; 6 * 1024 * 1024];
     let (answer, _) = machine.invoke(&most, 10000).await.unwrap();
     assert!(answer == most);
     drop(machine);
-    let grows = r#"next; head -c 7000000 /dev/zero | curl -sS -X POST -H 'Expect:' --data-binary @- \
+    let grows = r#"next; head -c 7000000 /dev/zero | curl -sS -o /dev/null -X POST -H 'Expect:' --data-binary @- \
                      "$api/invocation/$(id)/response"; sleep 60"#;
     let machine = Machine::start(grows).await;
     let (_, end) = machine.invoke(b"{}", 10000).await.unwrap();
@@ -240,7 +272,7 @@ fn zipped(files: &[(&str, &str)]) -> Vec<u8> {
 async fn unpacks_its_code() {
     let machine = Machine::boot(
         r#"next; . "$LAMBDA_TASK_ROOT/lib/answer.sh"
-           curl -sS -X POST -d "$answer" "$api/invocation/$(id)/response"; sleep 60"#,
+           curl -sS -o /dev/null -X POST -d "$answer" "$api/invocation/$(id)/response"; sleep 60"#,
     )
     .await;
     let zip = zipped(&[("lib/answer.sh", "answer=42"), ("other", "")]);

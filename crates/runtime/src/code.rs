@@ -32,7 +32,8 @@ pub fn unpack(zip: Vec<u8>, root: &Path) -> io::Result<u32> {
         }
         let mut file = File::create(&place)?;
         let wrote = io::copy(&mut io::Read::take(&mut entry, left + 1), &mut file)?;
-        left = left.checked_sub(wrote).ok_or_else(|| io::Error::other("it unpacks to over 250 MB"))?;
+        left =
+            left.checked_sub(wrote).ok_or_else(|| io::Error::other("it unpacks to over 250 MB"))?;
         // Zip files made on Windows carry no mode: such a file can be read and run, as Lambda has it.
         let mode = entry.unix_mode().map_or(0o755, |mode| (mode & 0o777) | 0o444);
         file.set_permissions(Permissions::from_mode(mode))?;

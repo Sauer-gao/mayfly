@@ -28,7 +28,7 @@ pub async fn call(State(daemon): State<Arc<Daemon>>, request: Request) -> Respon
     let start = start(&parts.headers, name);
     let id = start.request_id.clone();
     let event = event(&parts, path, &body.to_bytes(), &id, OffsetDateTime::now_utc());
-    match daemon.pool.invoke(name, start, event.to_string().as_bytes()).await {
+    match daemon.pool.invoke(name.to_owned(), start, event.to_string().into()).await {
         Err(why) => refused(name, why),
         Ok(reply) if reply.answer.end.failure.is_some() => {
             eprint!("{}", log(&id, &reply));
@@ -36,9 +36,9 @@ pub async fn call(State(daemon): State<Arc<Daemon>>, request: Request) -> Respon
         }
         Ok(reply) => {
             let mut answer = answer(&reply.answer.payload);
-            let restore = reply.waited.as_micros() as u64;
-            answer.headers_mut().insert("x-mayfly-restore-us", restore.into());
-            answer.headers_mut().insert("x-mayfly-function-us", reply.answer.end.micros.into());
+            for (name, micros) in reply.times() {
+                answer.headers_mut().insert(name, micros.into());
+            }
             answer
         }
     }
@@ -67,10 +67,7 @@ fn event(parts: &Parts, path: &str, body: &[u8], id: &str, now: OffsetDateTime) 
             percent_decode_str(&text).decode_utf8_lossy().into_owned()
         };
         let value = plain(value);
-        asked
-            .entry(plain(name))
-            .and_modify(|had| *had = format!("{had},{value}"))
-            .or_insert(value);
+        asked.entry(plain(name)).and_modify(|had| *had = format!("{had},{value}")).or_insert(value);
     }
     let cookies = parts.headers.get_all(header::COOKIE).iter().filter_map(|all| all.to_str().ok());
     let cookies: Vec<_> = cookies.flat_map(|all| all.split("; ")).collect();
@@ -142,7 +139,9 @@ fn answer(payload: &[u8]) -> Response {
         other => other.to_string(),
     };
     for (name, value) in returned["headers"].as_object().into_iter().flatten() {
-        if let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(text(value))) {
+        if let (Ok(name), Ok(value)) =
+            (HeaderName::try_from(name), HeaderValue::try_from(text(value)))
+        {
             headers.insert(name, value);
         }
     }
@@ -187,6 +186,9 @@ mod tests {
         assert_eq!(whole.headers().get_all("set-cookie").iter().count(), 2);
         assert_eq!(answer(br#""hi""#).status(), 200);
         assert_eq!(answer(br#"{"statusCode":99999}"#).status(), 502);
-        assert_eq!(answer(br#"{"statusCode":200,"isBase64Encoded":true,"body":"*"}"#).status(), 502);
+        assert_eq!(
+            answer(br#"{"statusCode":200,"isBase64Encoded":true,"body":"*"}"#).status(),
+            502
+        );
     }
 }

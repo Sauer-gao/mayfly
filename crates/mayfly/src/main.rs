@@ -55,7 +55,12 @@ struct Serve {
     /// Take only requests signed with this access key and its secret. Needed to listen beyond this host.
     #[arg(long, env = "MAYFLY_ACCESS_KEY_ID", requires = "secret_access_key")]
     access_key_id: Option<String>,
-    #[arg(long, env = "MAYFLY_SECRET_ACCESS_KEY", hide_env_values = true, requires = "access_key_id")]
+    #[arg(
+        long,
+        env = "MAYFLY_SECRET_ACCESS_KEY",
+        hide_env_values = true,
+        requires = "access_key_id"
+    )]
     secret_access_key: Option<String>,
 }
 
@@ -104,6 +109,6 @@ async fn serve(asks: Serve) -> Done {
         }
     };
     axum::serve(listener, server::router(daemon)).with_graceful_shutdown(ends).await?;
-    pool.close().await;
+    pool.close(asks.most).await;
     Ok(())
 }

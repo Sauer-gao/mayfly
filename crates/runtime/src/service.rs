@@ -14,8 +14,8 @@ use mayfly_wire::init::guest_server::{Guest, GuestServer};
 use mayfly_wire::init::{ConfigureAnswer, ConfigureRequest, HookAnswer, HookRequest, Moment};
 use mayfly_wire::v1::function_server::{Function, FunctionServer};
 use mayfly_wire::v1::{
-    BeginAnswer, BeginRequest, Failure, InvokeAnswer, InvokeEnd, InvokeRequest, InvokeStart, ReadyAnswer, ReadyRequest,
-    invoke_answer, invoke_request,
+    BeginAnswer, BeginRequest, Failure, InvokeAnswer, InvokeEnd, InvokeRequest, InvokeStart,
+    ReadyAnswer, ReadyRequest, invoke_answer, invoke_request,
 };
 use mayfly_wire::{CHUNK, MOST_PAYLOAD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,17 +157,21 @@ impl Function for Answers {
         request: Request<Streaming<BeginRequest>>,
     ) -> Result<Response<BeginAnswer>, Status> {
         let mut said = request.into_inner();
-        let mut zip = Vec::new();
+        let (mut zip, mut hold) = (Vec::new(), false);
         while let Some(part) = said.message().await? {
             zip.extend_from_slice(&part.zip);
+            hold |= part.hold;
         }
         let mut files = 0;
         if !zip.is_empty() {
             let root = std::env::var_os("LAMBDA_TASK_ROOT").unwrap_or_else(|| "/var/task".into());
-            files = code::unpack(zip, root.as_ref())
-                .map_err(|error| Status::invalid_argument(format!("the code's zip file: {error}")))?;
+            files = code::unpack(zip, root.as_ref()).map_err(|error| {
+                Status::invalid_argument(format!("the code's zip file: {error}"))
+            })?;
         }
-        self.0.begun.send_replace(true);
+        if !hold {
+            self.0.begun.send_replace(true);
+        }
         Ok(Response::new(BeginAnswer { files }))
     }
 
@@ -177,17 +181,12 @@ impl Function for Answers {
         let phase = settled.map_err(|_| Status::internal("the service ends"))?.clone();
         let log = self.0.written().await;
         Ok(Response::new(match phase {
-            Phase::Settled { restores, took } => ReadyAnswer {
-                init_micros: took.as_micros() as u64,
-                failure: None,
-                restores,
-                log,
-            },
-            Phase::Failed(failure) => ReadyAnswer {
-                failure: Some(failure),
-                log,
-                ..ReadyAnswer::default()
-            },
+            Phase::Settled { restores, took } => {
+                ReadyAnswer { init_micros: took.as_micros() as u64, failure: None, restores, log }
+            }
+            Phase::Failed(failure) => {
+                ReadyAnswer { failure: Some(failure), log, ..ReadyAnswer::default() }
+            }
             Phase::Starting => return Err(Status::internal("the function is still starting")),
         }))
     }
@@ -208,9 +207,7 @@ impl Function for Answers {
             Outcome::Failed(failure)
         } else {
             let Some(told) = self.0.give(Event { start, payload }) else {
-                return Err(Status::failed_precondition(
-                    "this machine has had its one event",
-                ));
+                return Err(Status::failed_precondition("this machine has had its one event"));
             };
             match tokio::time::timeout(timeout, told).await {
                 Ok(Ok(outcome)) => outcome,

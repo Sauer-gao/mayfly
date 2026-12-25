@@ -92,12 +92,12 @@ fn watch(program: &OsString, args: &[OsString]) -> io::Result<ExitStatus> {
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let ready = {
-            let mut fds = vec![
-                PollFd::new(&service, PollFlags::IN),
-                PollFd::new(&ended, PollFlags::IN),
-            ];
+            let mut fds =
+                vec![PollFd::new(&service, PollFlags::IN), PollFd::new(&ended, PollFlags::IN)];
             let which = [out.as_ref().map(AsFd::as_fd), err.as_ref().map(AsFd::as_fd)];
-            fds.extend(which.iter().flatten().map(|fd| PollFd::from_borrowed_fd(*fd, PollFlags::IN)));
+            fds.extend(
+                which.iter().flatten().map(|fd| PollFd::from_borrowed_fd(*fd, PollFlags::IN)),
+            );
             // Someone waits: look and do not sleep.
             let now = rustix::event::Timespec { tv_sec: 0, tv_nsec: 0 };
             poll(&mut fds, asked.then_some(&now))?;

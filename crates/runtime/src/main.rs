@@ -27,7 +27,9 @@ fn main() -> ExitCode {
         }
         _ => match args.last() {
             Some(socket) => service::serve(socket.as_ref()),
-            None => Err("usage: mayfly-runtime SOCKET | mayfly-runtime run -- PROGRAM ARGS…".into()),
+            None => {
+                Err("usage: mayfly-runtime SOCKET | mayfly-runtime run -- PROGRAM ARGS…".into())
+            }
         },
     };
     match done {

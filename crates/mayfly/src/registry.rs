@@ -57,9 +57,7 @@ impl Image {
             "rootfs": { "type": "layers", "diff_ids": [layer.digest] },
         });
         let config = Blob::new(config.to_string().into_bytes());
-        let part = |media: &str, blob: &Blob| {
-            json!({ "mediaType": media, "digest": blob.digest, "size": blob.bytes.len() })
-        };
+        let part = |media: &str, blob: &Blob| json!({ "mediaType": media, "digest": blob.digest, "size": blob.bytes.len() });
         let manifest = json!({
             "schemaVersion": 2,
             "mediaType": MANIFEST,

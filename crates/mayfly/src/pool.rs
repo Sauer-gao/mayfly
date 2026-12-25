@@ -2,9 +2,11 @@
 //! is gone after it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use bytes::Bytes;
 use mayfly_wire::v1::InvokeStart;
 use tokio::sync::Semaphore;
 
@@ -33,14 +35,34 @@ pub struct Pool {
     ahead: Semaphore,
     /// One permit for each request that has a machine.
     most: Arc<Semaphore>,
+    /// The daemon ends: no fork is made ahead any more.
+    closing: AtomicBool,
+}
+
+impl Reply {
+    pub fn waited(&self) -> Duration {
+        self.waits.iter().sum()
+    }
+
+    /// The times of a request, as headers of its answer.
+    pub fn times(&self) -> [(&'static str, u64); 4] {
+        let [disk, start, init] = self.waits.map(|span| span.as_micros() as u64);
+        [
+            ("x-mayfly-disk-us", disk),
+            ("x-mayfly-start-us", start),
+            ("x-mayfly-init-us", init),
+            ("x-mayfly-function-us", self.answer.end.micros),
+        ]
+    }
 }
 
 /// What a request came to, and what it took.
 pub struct Reply {
     pub function: Arc<Function>,
     pub answer: Answer,
-    /// How long the request waited for its machine: nothing when one waited for it.
-    pub waited: Duration,
+    /// How long the request waited for its machine: for the disk, for the start, and for the function's program when
+    /// that starts in the fork. Nothing when a fork was waiting for it.
+    pub waits: [Duration; 3],
 }
 
 pub enum Refused {
@@ -69,6 +91,7 @@ impl Pool {
             making: Mutex::default(),
             ahead: Semaphore::new(AHEAD),
             most: Arc::new(Semaphore::new(most)),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -127,6 +150,9 @@ impl Pool {
 
     /// Makes forks until every function has as many waiting as it asks for.
     fn fill(self: &Arc<Self>) {
+        if self.closing.load(Ordering::Relaxed) {
+            return;
+        }
         for it in hold(&self.known).values_mut() {
             while it.waiting.len() + it.coming < it.function.standby {
                 it.coming += 1;
@@ -248,8 +274,23 @@ impl Pool {
         Ok(known || failed)
     }
 
+    /// Answers a request. A caller that goes away takes nothing with it: the request has a task of its own, which sees
+    /// its machine through to the end.
     pub async fn invoke(
         self: &Arc<Self>,
+        name: String,
+        start: InvokeStart,
+        payload: Bytes,
+    ) -> Result<Reply, Refused> {
+        let pool = self.clone();
+        match tokio::spawn(async move { pool.answer(&name, start, &payload).await }).await {
+            Ok(answer) => answer,
+            Err(error) => Err(Refused::Problem(Problem::Other(format!("the request: {error}")))),
+        }
+    }
+
+    async fn answer(
+        self: Arc<Self>,
         name: &str,
         start: InvokeStart,
         payload: &[u8],
@@ -271,12 +312,12 @@ impl Pool {
             }
             return Err(Refused::TooMany);
         };
-        let (fork, waited) = match fork {
-            Some(fork) => (fork, Duration::ZERO),
+        let (fork, waits) = match fork {
+            Some(fork) => (fork, [Duration::ZERO; 3]),
             None => {
                 let fork = self.functions.fork(&function).await?;
-                let took = fork.took;
-                (fork, took)
+                let waits = [fork.disk, fork.start, fork.init];
+                (fork, waits)
             }
         };
         self.fill();
@@ -288,7 +329,7 @@ impl Pool {
             // Its memory is free only now.
             drop(turn);
         });
-        Ok(Reply { function, answer: answer?, waited })
+        Ok(Reply { function, answer: answer?, waits })
     }
 
     fn give_back(self: &Arc<Self>, function: &Function, fork: Fork) {
@@ -301,14 +342,16 @@ impl Pool {
         self.discard(fork);
     }
 
-    /// Removes every fork that waits, before the daemon ends.
-    pub async fn close(&self) {
-        let waiting: Vec<_> = {
-            let mut known = hold(&self.known);
-            known.drain().flat_map(|(_, it)| it.waiting).collect()
-        };
+    /// Removes every fork before the daemon ends: those that wait, those still being made, and those whose request
+    /// has just been answered.
+    pub async fn close(&self, most: usize) {
+        self.closing.store(true, Ordering::Relaxed);
+        let _all = self.ahead.acquire_many(AHEAD as u32).await;
+        let waiting: Vec<_> =
+            hold(&self.known).values_mut().flat_map(|it| std::mem::take(&mut it.waiting)).collect();
         for fork in waiting {
             self.end(fork).await;
         }
+        let _all = self.most.acquire_many(most as u32).await;
     }
 }

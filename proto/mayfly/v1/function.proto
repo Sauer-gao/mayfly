@@ -5,8 +5,7 @@ package mayfly.v1;
 // What the mayfly guest service answers inside a function's machine. mayflyd reaches it with virtax's own
 // machine call, so the machine opens no port for it and needs no network device.
 service Function {
-  // Starts the function's own program, which waits for this. What comes is a zip file of its code to unpack
-  // first; nothing comes when the image already has it.
+  // Unpacks the function's code, when any comes, and starts its own program, which waits for this.
   rpc Begin(stream BeginRequest) returns (BeginAnswer);
   // Answers once the function has finished starting: it asked for its first event, or it failed.
   rpc Ready(ReadyRequest) returns (ReadyAnswer);
@@ -15,7 +14,10 @@ service Function {
 }
 
 message BeginRequest {
+  // A part of the zip file of the function's code. None when the image already has it.
   bytes zip = 1;
+  // Only unpack: another call, in a fork of this machine, starts the program.
+  bool hold = 2;
 }
 
 message BeginAnswer {
