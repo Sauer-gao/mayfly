@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package mayfly.v1;
+
+// What the mayfly guest service answers inside a function's machine. mayflyd reaches it with virtax's own
+// machine call, so the machine opens no port for it and needs no network device.
+service Function {
+  // Starts the function's own program, which waits for this. What comes is a zip file of its code to unpack
+  // first; nothing comes when the image already has it.
+  rpc Begin(stream BeginRequest) returns (BeginAnswer);
+  // Answers once the function has finished starting: it asked for its first event, or it failed.
+  rpc Ready(ReadyRequest) returns (ReadyAnswer);
+  // One event in, one outcome out. A machine takes exactly one.
+  rpc Invoke(stream InvokeRequest) returns (stream InvokeAnswer);
+}
+
+message BeginRequest {
+  bytes zip = 1;
+}
+
+message BeginAnswer {
+  uint32 files = 1;
+}
+
+message ReadyRequest {}
+
+message ReadyAnswer {
+  // How long the function took from the start of its process to its first question for an event.
+  uint64 init_micros = 1;
+  // There when it never got that far.
+  Failure failure = 2;
+  // Whether the runtime speaks the snapshot protocol and is waiting in /restore/next.
+  bool restores = 3;
+  // What it wrote while it started.
+  bytes log = 4;
+}
+
+message InvokeStart {
+  string request_id = 1;
+  // How long the function has. A span and not an instant, so the machine's clock and the caller's need not agree.
+  uint64 timeout_ms = 2;
+  string function_arn = 3;
+  string trace_id = 4;
+  // The client context as JSON, already out of its base64.
+  string client_context = 5;
+}
+
+message InvokeRequest {
+  oneof is {
+    InvokeStart start = 1;
+    bytes payload = 2;
+  }
+}
+
+message Failure {
+  // Such as Unhandled, Runtime.ExitError or Sandbox.Timedout.
+  string kind = 1;
+  // The JSON the caller gets.
+  bytes body = 2;
+}
+
+message InvokeEnd {
+  Failure failure = 1;
+  // From the event's arrival in the machine to the function's answer.
+  uint64 micros = 2;
+  // Memory in use in the machine when the function answered, its kernel included.
+  uint64 memory_used = 3;
+  // What it wrote while it worked, the last 64 KiB.
+  bytes log = 4;
+  string content_type = 5;
+}
+
+message InvokeAnswer {
+  oneof is {
+    bytes payload = 1;
+    InvokeEnd end = 2;
+  }
+}

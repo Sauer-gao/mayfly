@@ -1,0 +1,24 @@
+[package]
+name = "mayfly-runtime"
+description = "The guest service of a mayfly function: the Lambda Runtime API inside a virtax machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+mayfly-wire.workspace = true
+rustix = { version = "1", features = ["event", "process"] }
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+mayfly-wire.workspace = true
+tempfile = "3"

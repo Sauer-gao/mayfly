@@ -1,0 +1,15 @@
+[package]
+name = "mayfly-wire"
+description = "The messages between mayflyd and the runtime inside a function's machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
