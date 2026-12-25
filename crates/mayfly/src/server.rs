@@ -548,8 +548,8 @@ async fn invoke(
     set("content-type", "application/json".to_owned());
     set("x-amzn-requestid", id.clone());
     set("x-amz-executed-version", reply.function.version.to_string());
-    for (name, micros) in reply.times() {
-        set(name, micros.to_string());
+    for (name, value) in reply.says() {
+        set(name, value);
     }
     if says("x-amz-log-type", "Tail") {
         let log = log(&id, &reply).into_bytes();

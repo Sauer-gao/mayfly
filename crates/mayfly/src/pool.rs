@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use mayfly_wire::v1::InvokeStart;
 use tokio::sync::{Semaphore, oneshot};
+use virtax::MachineId;
 
 use crate::functions::{Answer, Fork, Function, Functions, Made, Problem, Spec};
 
@@ -69,14 +70,15 @@ impl Reply {
         self.waits.iter().sum()
     }
 
-    /// The times of a request, as headers of its answer.
-    pub fn times(&self) -> [(&'static str, u64); 4] {
-        let [disk, start, init] = self.waits.map(|span| span.as_micros() as u64);
+    /// The machine a request ran in and its times, as headers of the answer.
+    pub fn says(&self) -> [(&'static str, String); 5] {
+        let [disk, start, init] = self.waits.map(|span| span.as_micros().to_string());
         [
+            ("x-mayfly-machine", self.machine.to_string()),
             ("x-mayfly-disk-us", disk),
             ("x-mayfly-start-us", start),
             ("x-mayfly-init-us", init),
-            ("x-mayfly-function-us", self.answer.end.micros),
+            ("x-mayfly-function-us", self.answer.end.micros.to_string()),
         ]
     }
 }
@@ -84,6 +86,8 @@ impl Reply {
 /// What a request came to, and what it took.
 pub struct Reply {
     pub function: Arc<Function>,
+    /// The machine it ran in, which is gone by now or about to be.
+    pub machine: MachineId,
     pub answer: Answer,
     /// How long the request waited for its machine: for the disk, for the start, and for the function's program when
     /// that starts in the fork. Nothing when a fork was waiting for it, and all under the start when one was coming.
@@ -372,13 +376,13 @@ impl Pool {
         self.fill();
         let start = InvokeStart { timeout_ms: function.timeout_ms, ..start };
         let answer = self.functions.invoke(&fork, start, payload).await;
-        let pool = self.clone();
+        let (pool, machine) = (self.clone(), fork.machine.clone());
         tokio::spawn(async move {
             pool.end(fork).await;
             // Its memory is free only now.
             drop(turn);
         });
-        Ok(Reply { function, answer: answer?, waits })
+        Ok(Reply { function, machine, answer: answer?, waits })
     }
 
     /// Removes every fork before the daemon ends: those that wait, those still being made, and those whose request

@@ -187,13 +187,13 @@ You need a virtax cluster (built and tested with 0.1.21), Rust 1.100 or newer wi
 The first deployment with a runtime waits for the worker to pull AWS's image, which is 40 to 200 MB.
 
 `demo/demo.sh` walks through all of it. `--urls` also answers plain HTTP at `/_/NAME/…`, as Lambda's function URLs do;
-nobody has to sign for those.
+nobody has to sign for those. Every answer names the machine it came from in `x-mayfly-machine`.
 
 ## Tests
 
 - `cargo test` checks the parts that need no virtax: request signatures against AWS's published examples, and the guest
   service with real processes in place of a function, including ones that crash, hang, or answer too much.
-- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 61 checks of isolation,
+- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 62 checks of isolation,
   errors, timeouts, running out of memory, payload limits, signatures, restore hooks, updates, and requests at once.
 
 ## What it does not do

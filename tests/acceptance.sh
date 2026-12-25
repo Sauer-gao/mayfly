@@ -66,10 +66,11 @@ python() {
     is "a second create is refused" "$(make mayfly-test-py python3.13 app.handler "$here/examples/python" 2>&1 | grep -c ResourceConflictException)" 1
     # Six at once.
     for n in $(seq 6); do
-        curl -s --noproxy '*' "$base/_/mayfly-test-py/some/path?n=$n" > "$work/at-once.$n" &
+        curl -s --noproxy '*' -o "$work/at-once.$n" -w '%header{x-mayfly-machine}\n' "$base/_/mayfly-test-py/some/path?n=$n" > "$work/machine.$n" &
     done
     wait $(jobs -p)
     is "each has a machine of its own" "$(cat "$work"/at-once.* | jq -c .served | sort | uniq -c | tr -s ' ')" " 6 1"
+    is "and virtax has six names for them" "$(cat "$work"/machine.* | grep '^mch_' | sort -u | wc -l)" 6
     is "each has its own request" "$(cat "$work"/at-once.* | jq -r .request_id | sort -u | wc -l)" 6
 }
 

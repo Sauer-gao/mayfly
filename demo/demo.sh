@@ -11,14 +11,14 @@ cd "$work" || exit
 
 says() { printf '\n\033[1;36m# %s\033[0m\n' "$*"; sleep "$(awk "BEGIN { print 2.5 * ${PACE:-1} }")"; }
 runs() { printf '\033[1m$ %s\033[0m\n' "$1"; sleep "$(awk "BEGIN { print 1 * ${PACE:-1} }")"; eval "$1"; }
-code() { (cd "$here/examples/$1" && zip -q "$work/$1.zip" ./*.py ./*.mjs 2> /dev/null); }
+code() { cp "$here/examples/$1"/* "$work" && (cd "$here/examples/$1" && zip -q "$work/$1.zip" ./*); }
 ready() {
     for name; do
         until [ "$(aws lambda get-function-configuration --function-name "$name" | jq -r .State)" != Pending ]; do sleep 0.5; done
     done
 }
 create() { aws lambda create-function --role $role --timeout 30 "$@" | jq -c '{FunctionName, State}'; }
-timed() { curl -s --noproxy '*' -o /dev/null -w '%{time_total} s\n' "$base/_/$1/"; }
+timed="curl -s -o /dev/null -w '%{time_total} s in %header{x-mayfly-machine}\n' $base/_"
 clean() {
     for name in hello node table table-snap; do aws lambda delete-function --function-name "$name" 2> /dev/null; done
 }
@@ -33,12 +33,12 @@ prepare() {
 }
 
 show() {
-    code python; code node
+    code node; code python
     aws lambda delete-function --function-name hello 2> /dev/null
     clear
     says "mayfly: a Lambda endpoint on virtax. Every request gets a machine of its own."
     says "This is the AWS CLI, pointed at mayfly. The function is an ordinary Lambda function."
-    runs "grep -A8 'def handler' $here/examples/python/app.py"
+    runs "sed -n '/^served/,/left_behind\"/p' app.py"
     runs "aws lambda create-function --function-name hello --runtime python3.13 --handler app.handler --role $role --zip-file fileb://python.zip --memory-size 256 --tags mayfly:standby=1 | jq -c '{Runtime, State}'"
     says "mayfly boots AWS's own Python image, puts the code in it, and takes a virtax point."
     ready hello; sleep 4
@@ -47,12 +47,12 @@ show() {
         runs "aws lambda invoke --function-name hello --cli-binary-format raw-in-base64-out --payload '{\"name\":\"$n\"}' out.json > said.json; jq -c '{hello, served, found_left_behind, uuid4}' out.json"
         sleep 3
     done
-    says "Each of those was a new virtual machine. With one waiting ahead, this is what a request takes:"
-    for _ in 1 2 3; do runs "curl -s -o /dev/null -w '%{time_total} s\n' $base/_/hello/"; sleep 3; done
+    says "Each request ran in a virtual machine of its own. With one waiting ahead, this is what it takes:"
+    for _ in 1 2 3; do runs "$timed/hello/"; sleep 3; done
     says "Some functions are slow to start. This one loads a table of 600,000 rows first."
-    runs "timed table"
+    runs "$timed/table/"
     says "The same with SnapStart: virtax captured it after it loaded the table, and a request carries on from there."
-    runs "timed table-snap"
+    runs "$timed/table-snap/"
     says "But a copy of a started program has a copy of its random numbers. For Node that is all of them, so:"
     runs "aws lambda create-function --function-name node-snap --runtime nodejs22.x --handler index.handler --role $role --zip-file fileb://node.zip $snap 2>&1 | fold -s -w 100"
     says "Without SnapStart, Node starts in its own fork, and every id is its own."

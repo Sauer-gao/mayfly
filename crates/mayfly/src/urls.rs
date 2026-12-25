@@ -36,8 +36,10 @@ pub async fn call(State(daemon): State<Arc<Daemon>>, request: Request) -> Respon
         }
         Ok(reply) => {
             let mut answer = answer(&reply.answer.payload);
-            for (name, micros) in reply.times() {
-                answer.headers_mut().insert(name, micros.into());
+            for (name, value) in reply.says() {
+                if let Ok(value) = HeaderValue::try_from(value) {
+                    answer.headers_mut().insert(name, value);
+                }
             }
             answer
         }
