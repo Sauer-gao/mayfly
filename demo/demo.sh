@@ -10,7 +10,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 cd "$work" || exit
 
 says() { printf '\n\033[1;36m# %s\033[0m\n' "$*"; sleep "$(awk "BEGIN { print 2.5 * ${PACE:-1} }")"; }
-runs() { printf '\033[1m$ %s\033[0m\n' "$1"; sleep "$(awk "BEGIN { print 1 * ${PACE:-1} }")"; eval "$1"; }
+runs() { printf '\033[1m$ %s\033[0m\n' "$1"; sleep "$(awk "BEGIN { print 1 * ${PACE:-1} }")"; eval "$1" < /dev/null; }
 code() { cp "$here/examples/$1"/* "$work" && (cd "$here/examples/$1" && zip -q "$work/$1.zip" ./*); }
 ready() {
     for name; do
