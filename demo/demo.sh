@@ -18,7 +18,8 @@ ready() {
     done
 }
 create() { aws lambda create-function --role $role --timeout 30 "$@" | jq -c '{FunctionName, State}'; }
-timed="curl -s -o /dev/null -w '%{time_total} s in %header{x-mayfly-machine}\n' $base/_"
+timed="curl -s -o /dev/null -w '%{time_total} s in %header{x-mayfly-machine}\n' \$URL"
+page() { clear; says "$1"; }
 clean() {
     for name in hello node table table-snap; do aws lambda delete-function --function-name "$name" 2> /dev/null; done
 }
@@ -35,28 +36,39 @@ prepare() {
 show() {
     code node; code python
     aws lambda delete-function --function-name hello 2> /dev/null
-    clear
-    says "mayfly: a Lambda endpoint on virtax. Every request gets a machine of its own."
-    says "This is the AWS CLI, pointed at mayfly. The function is an ordinary Lambda function."
+    export ROLE=$role URL=$base/_
+    page "mayfly: a Lambda-compatible endpoint on virtax. Every request gets a machine of its own."
+    says "Recorded on a laptop, three levels of virtualization deep: the times are not virtax's best."
+    says "The function is an ordinary Lambda function, and this is the AWS CLI, pointed at mayfly."
     runs "sed -n '/^served/,/left_behind\"/p' app.py"
-    runs "aws lambda create-function --function-name hello --runtime python3.13 --handler app.handler --role $role --zip-file fileb://python.zip --memory-size 256 --tags mayfly:standby=1 | jq -c '{Runtime, State}'"
+    sleep 2
+    runs "aws lambda create-function --function-name hello --runtime python3.13 --handler app.handler \\
+      --role $ROLE --zip-file fileb://python.zip --memory-size 256 \\
+      --tags mayfly:standby=1 | jq -c '{Runtime, State}'"
     says "mayfly boots AWS's own Python image, puts the code in it, and takes a virtax point."
     ready hello; sleep 4
-    says "'served' is a global counter, and each request leaves a file behind. No request finds either."
+    page "'served' is a global counter, and each request leaves a file behind. No request finds either."
     for n in 1 2 3; do
-        runs "aws lambda invoke --function-name hello --cli-binary-format raw-in-base64-out --payload '{\"name\":\"$n\"}' out.json > said.json; jq -c '{hello, served, found_left_behind, uuid4}' out.json"
+        echo "{\"name\": \"request $n\"}" > event.json
+        runs "aws lambda invoke --function-name hello --payload fileb://event.json out.json > said.json
+  jq -c '{hello, served, found_left_behind, uuid4}' out.json"
         sleep 3
     done
     says "Each request ran in a virtual machine of its own. With one waiting ahead, this is what it takes:"
     for _ in 1 2 3; do runs "$timed/hello/"; sleep 3; done
-    says "Some functions are slow to start. This one loads a table of 600,000 rows first."
+    sleep 1
+    page "Some functions are slow to start. This one loads a table of 600,000 rows first."
     runs "$timed/table/"
-    says "The same with SnapStart: virtax captured it after it loaded the table, and a request carries on from there."
+    says "The same with SnapStart: virtax captured it with the table loaded, and it carries on from there."
     runs "$timed/table-snap/"
-    says "But a copy of a started program has a copy of its random numbers. For Node that is all of them, so:"
-    runs "aws lambda create-function --function-name node-snap --runtime nodejs22.x --handler index.handler --role $role --zip-file fileb://node.zip $snap 2>&1 | fold -s -w 100"
+    sleep 1
+    page "But a copy of a started program has a copy of its random numbers. For Node, that is all of them, so:"
+    runs "aws lambda create-function --function-name node-snap --runtime nodejs22.x --handler index.handler \\
+      --role $ROLE --zip-file fileb://node.zip \\
+      --snap-start ApplyOn=PublishedVersions 2>&1 | fold -s -w 100"
+    sleep 3
     says "Without SnapStart, Node starts in its own fork, and every id is its own."
-    for _ in 1 2 3; do runs "curl -s $base/_/node/ | jq -c '{served, uuid4}'"; sleep 3; done
+    for _ in 1 2 3; do runs "curl -s \$URL/node/ | jq -c '{served, uuid4}'"; sleep 3; done
     says "One request, one machine. The code, the tests and the numbers are in the repository."
 }
 
