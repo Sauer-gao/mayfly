@@ -212,9 +212,37 @@ versions() {
     is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
 }
 
+changes() {
+    mkdir "$work/app"
+    cat > "$work/app/app.py" << 'PY'
+import os
+def handler(event, context):
+    return {"stage": os.environ.get("STAGE"), "memory": context.memory_limit_in_mb, "version": context.function_version}
+PY
+    is "one with a variable is made" "$(make mayfly-test-change python3.13 app.handler "$work/app" --memory-size 256 --timeout 8 --environment 'Variables={STAGE=one}' --tags team=a)" Active/Successful
+    code=$(lambda get-function-configuration --function-name mayfly-test-change | jq -r .CodeSha256)
+    is "the code's hash is that of the zip file" "$code" "$(openssl dgst -sha256 -binary "$work/code.zip" | base64)"
+    lambda update-function-configuration --function-name mayfly-test-change --memory-size 512 --environment 'Variables={STAGE=two}' > /dev/null
+    is "it is changed without its code" "$(settled mayfly-test-change)" Active/Successful
+    call mayfly-test-change '{}'
+    is "the code is the same, and the rest is new" "$(out '"\(.stage) \(.memory) \(.version)"')" "two 512 2"
+    is "and so is the hash" "$(lambda get-function-configuration --function-name mayfly-test-change | jq -r .CodeSha256)" "$code"
+    arn=$(lambda get-function-configuration --function-name mayfly-test-change | jq -r .FunctionArn)
+    lambda tag-resource --resource "$arn" --tags mayfly:standby=1,to-go=x
+    settled mayfly-test-change > /dev/null
+    lambda untag-resource --resource "$arn" --tag-keys to-go
+    settled mayfly-test-change > /dev/null
+    is "tags come and go" "$(lambda list-tags --resource "$arn" | jq -cS .Tags)" '{"mayfly:standby":"1","team":"a"}'
+    call mayfly-test-change '{}'
+    is "and it still has its code" "$(out .stage)" two
+    lambda update-function-configuration --function-name mayfly-test-change --runtime nodejs22.x > /dev/null 2> "$work/err"
+    is "another runtime needs the code again" "$(grep -c InvalidParameterValueException "$work/err")" 1
+    lambda delete-function --function-name mayfly-test-change > /dev/null
+}
+
 replay() {
     # shellcheck disable=SC2086
-    mayfly() { ${MAYFLY:-mayfly} "$@"; }
+    mayfly() { ${MAYFLY:-command mayfly} "$@"; }
     kept() { # TEXT: the id of the kept request whose line has it, once there is one
         for _ in $(seq 60); do
             id=$(mayfly failures mayfly-test-replay | grep -m1 -- "$1" | cut -d' ' -f1)
@@ -279,7 +307,7 @@ PY
     lambda delete-function --function-name mayfly-test-replay > /dev/null
 }
 
-[ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions replay
+[ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions changes replay
 # Each is a process group, to be stopped with all it started.
 set -m
 declare -A runs

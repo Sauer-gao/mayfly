@@ -39,5 +39,8 @@ pub fn unpack(zip: Vec<u8>, root: &Path) -> io::Result<u32> {
         file.set_permissions(Permissions::from_mode(mode))?;
         files += 1;
     }
+    // A point holds what the disk does not have yet, in the machine's memory. The function's next version may be made from
+    // this disk alone.
+    rustix::fs::syncfs(File::open(root)?)?;
     Ok(files)
 }

@@ -14,7 +14,8 @@ snapshot, hands it that one request, and destroys it. Two things follow:
   the clock put back to when it came. Nothing has to be recorded for that beforehand.
 
 Do not take my word for it: [every push](https://github.com/Sauer-gao/mayfly/actions/workflows/live.yml) installs virtax
-on one of GitHub's free runners, runs all the tests against it and measures it. The results are the summary of the run.
+on one of GitHub's free runners, runs all the tests against it and measures it. The results are the summary of the run,
+which GitHub shows to those who are signed in.
 [ci/cluster.sh](ci/cluster.sh) does the same to any Ubuntu 26.04 with KVM that you can throw away.
 
 Here it is running, in a minute and a half, without sound:
@@ -61,6 +62,9 @@ elsewhere, and the functions are there.
 **A request** gets a copy of the disk and a machine started from the point. When it is answered, the machine is stopped
 and removed.
 
+**Changing** a function's memory, variables or tags needs no upload. The new version is made in a machine that starts
+with a copy of the old one's disk, where the code is. Requests go to the old version until the new one is there.
+
 There are two choices to make for a function, and they are independent.
 
 | | what is in the point | a request with no fork waiting | asked for with |
@@ -70,6 +74,11 @@ There are two choices to make for a function, and they are independent.
 
 `--tags mayfly:standby=N` keeps N forks ready ahead of requests, each still for one request only. `mayfly:standby=1-8`
 keeps one, and up to eight while requests come fast: as many as come while a fork is made, and some to spare.
+
+**Many requests at once** take turns. Starting a machine is work for a processor, and eight started together are all
+late, so mayfly starts four at a time (`--starting`). What is made goes to the request that has waited longest,
+whichever it was ordered for. A start that takes over five seconds gives its turn away, so a function that is slow to
+start does not hold up the others.
 
 With SnapStart, the function is captured while it waits in `GET /invocation/next`. That is a TCP connection inside the
 machine, to a server inside the same machine, so both ends of it are in the snapshot and the connection still works in
@@ -84,24 +93,24 @@ fails, because it raises, exits, or runs out of time or memory, its caller is an
 point of its machine before removing that. The event, the answer and the log are still in the machine's memory, so there
 is no other store: the failure is one more point, found by its labels.
 
-Here a shop was sent a coupon a few seconds before it was valid:
+Here [a shop](examples/shop/app.py) was sent a coupon a few seconds before it was valid:
 
 ```console
-$ mayfly failures
-a180dbd9-587a-4f13-a660-bb08f0c064fe  2026-12-25 17:47:00Z  shop 1  Unhandled  ValueError: this coupon is not valid yet
-$ mayfly replay a180 --times 3
-request  a180dbd9-587a-4f13-a660-bb08f0c064fe of shop version 1, 2026-12-25 17:47:00Z
-event    {"price":20,"coupon":5,"valid_from":"2026-12-25T17:47:24Z"}
-failed   Unhandled  ValueError: this coupon is not valid yet
+$ mayfly failures shop
+edee9362-ad60-460b-9dc5-058e7d3b61bf  2026-12-25 18:13:39Z  shop 1  Unhandled  ValueError: not valid yet
+$ mayfly replay edee93 --times 3
+request  edee9362-ad60-460b-9dc5-058e7d3b61bf of shop version 1, 2026-12-25 18:13:39Z
+event    {"price": 20, "coupon": 5, "valid_from": 1798222425}
+failed   Unhandled  ValueError: not valid yet
 
 3 times from the point of version 1, the clock put back to then:
-  1  mch_ad5039a2615df01b4fcd  the same  Unhandled  ValueError: this coupon is not valid yet
-  2  mch_3a3696e41a9890a84bbb  the same  Unhandled  ValueError: this coupon is not valid yet
-  3  mch_caf497dbeb8ebaa53c0a  the same  Unhandled  ValueError: this coupon is not valid yet
+  1  mch_bb8977ddc4d99d56a8b5  the same  Unhandled  ValueError: not valid yet
+  2  mch_ca869e732311afc7ddaa  the same  Unhandled  ValueError: not valid yet
+  3  mch_2f50389252055f4d9ead  the same  Unhandled  ValueError: not valid yet
 
 the same 3 of 3, to the last byte
 the clock of now:
-     mch_8194ccb9bee2b063cd0b  OTHERWISE  answered  {"pays": 15}
+     mch_0a6eebaad6efa319ecfa  OTHERWISE  answered  {"pays": 15}
 
 It comes every time with the clock put back, and not with the clock of now: it is the time it fails on.
 ```
@@ -136,13 +145,13 @@ that always fails costs three points and no more; those of older versions make r
 says another number. **An event can hold what its sender would not want kept**: 0 keeps none, and removing a function
 removes its failures.
 
-Others in this hackathon go back in time too, and have a harder problem.
-[rhod](https://github.com/Mahrez-cmd/rhod) and [whodunit](https://github.com/itssaharsh/whodunit) look after a server
-that lives long, where any earlier request may be to blame. So they take a point every second or few, record what comes
-in, search, and prove by replays which request it was; whodunit also finds the line of code.
-[kiln](https://github.com/kabirrajsingh/kiln) freezes a build or test that failed, to be attached to. Where a machine has
-one request there is nothing to search and nothing to record while all is well, and its clock can be set. The price is
-that mayfly knows less of the outside: whodunit records the network's packets, and mayfly does not.
+Others in this hackathon go back in time too, and have a harder problem. [rhod](https://github.com/Mahrez-cmd/rhod) and
+[whodunit](https://github.com/itssaharsh/whodunit) look after a server that lives long, where any earlier request may be
+to blame. So they take a point every second or few, record what comes in, search, and prove by replays which request it
+was; whodunit also finds the line of code. [kiln](https://github.com/kabirrajsingh/kiln) freezes a build or test that
+failed, to be attached to. Where a machine has one request there is nothing to search and nothing to record while all is
+well, and its clock can be set. The price is that mayfly knows less of the outside: whodunit records the network's
+packets, and mayfly does not.
 
 ## What it measures
 
@@ -184,8 +193,9 @@ Several requests at once, to the small Python function, with no fork waiting. No
 It does not scale well here. Each request starts a machine, and eight of them share a laptop's processor.
 
 Most of a fork's time is page faults: its memory is fetched as it is touched, and under this much nesting each fault
-costs 0.2 to 0.3 ms (`bench/faults.sh`, as root on the worker). On [a runner of GitHub's](https://github.com/Sauer-gao/mayfly/actions/runs/51820356859)
-the faults are within 6 % of these, and the exits 14 to 37 % fewer:
+costs 0.2 to 0.3 ms (`bench/faults.sh`, as root on the worker). On [a runner of
+GitHub's](https://github.com/Sauer-gao/mayfly/actions/runs/51820356859) the faults are within 6 % of these, and the
+exits 14 to 37 % fewer:
 
 | one request of | page faults | exits |
 |---|--:|--:|
@@ -272,6 +282,9 @@ address as the workers see it. On a machine to throw away, `ci/cluster.sh` does 
    export AWS_ACCESS_KEY_ID=any AWS_SECRET_ACCESS_KEY=any
    ```
 
+   boto3 and the other SDKs read the same variables. For Terraform's AWS provider there is an
+   [example](examples/terraform/main.tf).
+
 The first deployment with a runtime waits for the worker to pull AWS's image, which is 40 to 200 MB.
 
 `demo/demo.sh` walks through all of it. `--urls` also answers plain HTTP at `/_/NAME/…`, as Lambda's function URLs do;
@@ -281,10 +294,11 @@ nobody has to sign for those. Every answer names the machine it came from in `x-
 
 - `cargo test` checks the parts that need no virtax: request signatures against AWS's published examples, and the guest
   service with real processes in place of a function, including ones that crash, hang, or answer too much.
-- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 80 checks of isolation,
-  errors, timeouts, running out of memory, payload limits, signatures, restore hooks, updates, requests at once, and
-  failed requests run again.
-- `.github/workflows/live.yml` does both on a new virtax cluster for every push.
+- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 88 checks of isolation,
+  errors, timeouts, running out of memory, payload limits, signatures, restore hooks, updates, changes, requests at
+  once, and failed requests run again.
+- `tests/clients.sh` uses mayfly from boto3 and from Terraform with its AWS provider, neither of them changed.
+- `.github/workflows/live.yml` does all of these on a new virtax cluster for every push.
 
 ## What it does not do
 

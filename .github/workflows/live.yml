@@ -36,10 +36,21 @@ jobs:
           - { does: cold, runs: bench/all.sh cold }
           - { does: faults, runs: bench/all.sh faults }
           - { does: starting, runs: bench/starting.sh }
+          - { does: clients, runs: tests/clients.sh }
     name: ${{ matrix.does }}
     steps:
       - uses: actions/checkout@v5
       - run: ci/cluster.sh
+      - if: matrix.does == 'clients'
+        env:
+          VERSION: 1.17.3
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends python3-boto3 unzip > /dev/null
+          cd "$(mktemp -d)"
+          curl -fsSLO --retry 5 "https://releases.hashicorp.com/terraform/$VERSION/terraform_${VERSION}_linux_amd64.zip"
+          curl -fsSL --retry 5 "https://releases.hashicorp.com/terraform/$VERSION/terraform_${VERSION}_SHA256SUMS" | grep ' terraform_.*_linux_amd64.zip$' | sha256sum -c
+          unzip -q terraform_*.zip
+          sudo install -m 755 terraform /usr/local/bin/
       - name: ${{ matrix.runs }}
         timeout-minutes: 25
         env:

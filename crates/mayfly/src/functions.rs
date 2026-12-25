@@ -109,7 +109,23 @@ pub struct Spec {
     /// What AWS's API calls it, given back as it came.
     pub runtime: String,
     pub handler: String,
+    pub role: String,
+    pub description: String,
+    pub tags: BTreeMap<String, String>,
+    pub code: Code,
 }
+
+/// Where a function's code comes from when it is not in its image or its zip file: a version of it that has it on its
+/// disk. And what is told of the code, which is no more than what came of its upload.
+#[derive(Clone, Debug, Default)]
+pub struct Code {
+    pub on: Option<(DiskId, Says)>,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// What an image runs: its entrypoint and its command. The copy of a disk does not say.
+type Says = (Vec<String>, Vec<String>);
 
 /// What a point says of the function it is of, in its labels. The cluster keeps the points, and nothing else is kept.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +147,18 @@ pub struct Kept {
     pub starts: Starts,
     pub runtime: String,
     pub handler: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub says: Says,
     /// How long its program took to start: what every request is spared when it started before the point.
     pub init_micros: u64,
     pub steps: Made,
@@ -150,7 +178,8 @@ impl Kept {
         match labels.len() {
             0..=PARTS => Ok(labels),
             _ => Err(other(format!(
-                "the function's command and the names of its variables take over {} characters",
+                "the function's command, its tags and the names of its variables take over {} \
+                 characters",
                 PARTS * LONGEST
             ))),
         }
@@ -186,7 +215,7 @@ impl Function {
         arn(&self.name)
     }
 
-    /// What it was made of, but for its code.
+    /// What it was made of. Its code is on its disk.
     pub fn spec(&self) -> Spec {
         Spec {
             name: self.name.clone(),
@@ -205,6 +234,14 @@ impl Function {
             starts: self.starts,
             runtime: self.runtime.clone(),
             handler: self.handler.clone(),
+            role: self.role.clone(),
+            description: self.description.clone(),
+            tags: self.tags.clone(),
+            code: Code {
+                on: Some((self.boot.clone(), self.says.clone())),
+                sha256: self.sha256.clone(),
+                bytes: self.bytes,
+            },
         }
     }
 
@@ -401,14 +438,28 @@ impl Functions {
         let mut made = Made::default();
         let name = format!("mayfly-{}-{version}", spec.name);
         let began = Instant::now();
-        let image = self.client.disks().from_image(&spec.image).name(&name).label(ROLE, BUILD);
-        let boot = in_time("making a disk of the image", image.wait()).await?;
+        let boot = match &spec.code.on {
+            // Whatever the function wrote to its disk before its point was taken is there too.
+            Some((disk, _)) => {
+                let copy = self.client.disk(disk).copy().name(&name).label(ROLE, BUILD);
+                in_time("copying the function's disk", copy.wait()).await?
+            }
+            None => {
+                let image = self.client.disks().from_image(&spec.image);
+                let image = image.name(&name).label(ROLE, BUILD);
+                in_time("making a disk of the image", image.wait()).await?
+            }
+        };
+        let says = match &spec.code.on {
+            Some((_, says)) => says.clone(),
+            None => boot.says.clone().map(|says| (says.command, says.args)).unwrap_or_default(),
+        };
         if let DiskState::Failed { why } = &boot.state {
             let _ = self.client.disk(&boot.id).remove().await;
             return Err(other(format!("no disk could be made of {}: {why}", spec.image)));
         }
         made.image_ms = since(began);
-        let machine = self.boot(spec, &name, version, &boot, &mut made).await;
+        let machine = self.boot(spec, &name, version, &boot.id, &says, &mut made).await;
         let machine = match machine {
             Ok(machine) => machine,
             Err(problem) => {
@@ -416,7 +467,7 @@ impl Functions {
                 return Err(problem);
             }
         };
-        let point = self.start_and_capture(spec, &name, version, &machine, &mut made).await;
+        let point = self.start_and_capture(spec, &name, version, &machine, says, &mut made).await;
         self.discard(&machine).await?;
         let point = point?;
         let id = point.id.clone();
@@ -431,17 +482,14 @@ impl Functions {
         spec: &Spec,
         name: &str,
         version: u64,
-        boot: &virtax::Disk,
+        boot: &DiskId,
+        (entrypoint, command): &Says,
         made: &mut Made,
     ) -> Result<MachineId, Problem> {
-        let says = boot.says.clone();
-        let says = says.ok_or_else(|| other("the image does not say what it runs"))?;
-        let given = |mine: &Vec<String>, its: Vec<String>| match mine.is_empty() {
-            true => its,
-            false => mine.clone(),
-        };
-        let mut runs = given(&spec.entrypoint, says.command);
-        runs.extend(given(&spec.command, says.args));
+        fn given<'a>(mine: &'a [String], its: &'a [String]) -> &'a [String] {
+            if mine.is_empty() { its } else { mine }
+        }
+        let runs = [given(&spec.entrypoint, entrypoint), given(&spec.command, command)].concat();
         if runs.is_empty() {
             return Err(other("neither the image nor the function names a program to run"));
         }
@@ -450,7 +498,7 @@ impl Functions {
         let mut create = self
             .client
             .machines()
-            .create_oci(&boot.id, size)
+            .create_oci(boot, size)
             .name(name)
             .label(ROLE, BUILD)
             .command([PROGRAM, "run", "--"].map(str::to_owned).into_iter().chain(runs))
@@ -472,6 +520,7 @@ impl Functions {
         name: &str,
         version: u64,
         machine: &MachineId,
+        says: Says,
         made: &mut Made,
     ) -> Result<virtax::Point, Problem> {
         let began = Instant::now();
@@ -496,6 +545,12 @@ impl Functions {
             starts: spec.starts,
             runtime: spec.runtime.clone(),
             handler: spec.handler.clone(),
+            role: spec.role.clone(),
+            description: spec.description.clone(),
+            tags: spec.tags.clone(),
+            sha256: spec.code.sha256.clone(),
+            bytes: spec.code.bytes,
+            says,
             init_micros: init.as_micros() as u64,
             steps: made.clone(),
         };
@@ -873,6 +928,12 @@ mod tests {
             starts: Starts::BeforePoint,
             runtime: "python3.13".into(),
             handler: "app.händler".into(),
+            role: "arn:aws:iam::0:role/r".into(),
+            description: String::new(),
+            tags: [("team".to_owned(), "søk".to_owned())].into(),
+            sha256: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into(),
+            bytes: 1,
+            says: (vec!["/lambda-entrypoint.sh".into()], Vec::new()),
             init_micros: 5,
             steps: Made::default(),
         }

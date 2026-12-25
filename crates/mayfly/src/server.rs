@@ -1,5 +1,5 @@
-//! The part of AWS Lambda's HTTP API that makes, invokes, lists and removes functions, as the AWS CLI and SDKs call it
-//! when they are given this daemon as their endpoint. <https://docs.aws.amazon.com/lambda/latest/api/>
+//! The part of AWS Lambda's HTTP API that makes, changes, invokes, lists and removes functions, as the AWS CLI, the SDKs
+//! and Terraform call it when they are given this daemon as their endpoint. <https://docs.aws.amazon.com/lambda/latest/api/>
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -20,12 +20,13 @@ use mayfly_wire::MOST_PAYLOAD;
 use mayfly_wire::v1::InvokeStart;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use virtax::NetworkId;
 
-use crate::functions::{Function, KEEPS, Spec, Starts, arn};
+use crate::functions::{self, Function, KEEPS, Spec, Starts, arn};
 use crate::pool::{Making, Pool, Refused, Reply};
 use crate::{sigv4, urls};
 
@@ -54,7 +55,13 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route(functions, get(list).post(create))
         .route("/2015-03-31/functions/", get(list).post(create))
         .route("/2015-03-31/functions/{name}", get(describe).delete(remove))
-        .route("/2015-03-31/functions/{name}/configuration", get(configuration))
+        .route(
+            "/2015-03-31/functions/{name}/configuration",
+            get(configuration).put(update_configuration),
+        )
+        .route("/2015-03-31/functions/{name}/versions", get(versions))
+        .route("/2020-06-30/functions/{name}/code-signing-config", get(code_signing))
+        .route("/2017-03-31/tags/{arn}", get(tags).post(tag).delete(untag))
         .route("/2015-03-31/functions/{name}/code", put(update_code))
         .route("/2015-03-31/functions/{name}/invocations", post(invoke))
         .layer(middleware::from_fn_with_state(daemon.clone(), signed));
@@ -147,6 +154,9 @@ struct Code {
     zip_file: Option<String>,
     image_uri: Option<String>,
     s3_bucket: Option<String>,
+    /// A version of the function that has the code already, and the image it is in.
+    #[serde(skip)]
+    had: Option<(String, functions::Code)>,
 }
 
 #[derive(Default, Deserialize)]
@@ -176,6 +186,9 @@ struct Create {
     layers: Vec<String>,
     snap_start: SnapStart,
     tags: BTreeMap<String, String>,
+    role: String,
+    description: String,
+    architectures: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -229,13 +242,20 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     if !asks.layers.is_empty() || asks.code.s3_bucket.is_some() {
         return Err("mayfly takes code as ZipFile or ImageUri, and no layers".into());
     }
-    let (image, zip) = match (asks.code.image_uri, asks.code.zip_file) {
-        (Some(image), None) => (image, Vec::new()),
-        (None, Some(zip)) => {
+    if asks.architectures.iter().any(|it| it != "x86_64") {
+        return Err("mayfly runs functions for x86_64".into());
+    }
+    let (image, zip, code) = match (asks.code.image_uri, asks.code.zip_file, asks.code.had) {
+        (None, None, Some((image, code))) => (image, Vec::new(), code),
+        (Some(image), None, _) => (image, Vec::new(), functions::Code::default()),
+        (None, Some(zip), _) => {
             let image = base_image(&asks.runtime).ok_or_else(|| {
                 format!("mayfly knows no image for the runtime {:?}", asks.runtime)
             })?;
-            (image, unzip(&zip)?)
+            let zip = unzip(&zip)?;
+            let sha256 = BASE64_STANDARD.encode(Sha256::digest(&zip));
+            let bytes = zip.len() as u64;
+            (image, zip, functions::Code { sha256, bytes, on: None })
         }
         _ => return Err("Code is either a ZipFile or an ImageUri".into()),
     };
@@ -264,7 +284,7 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
         return Err(NODE_REPEATS.into());
     }
     let command = match asks.image_config.command {
-        command if command.is_empty() && !zip.is_empty() => vec![asks.handler.clone()],
+        command if command.is_empty() && !asks.handler.is_empty() => vec![asks.handler.clone()],
         command => command,
     };
     Ok(Spec {
@@ -285,7 +305,22 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
         starts,
         runtime: asks.runtime,
         handler: asks.handler,
+        role: asks.role,
+        description: asks.description,
+        tags: asks.tags,
+        code,
     })
+}
+
+/// What is the same for every function, or follows from its name and runtime. Clients that compare what they asked for
+/// with what they got look for these.
+fn and_always(shown: &mut Value, name: &str, runtime: &str) {
+    shown["PackageType"] = if runtime.is_empty() { "Image" } else { "Zip" }.into();
+    shown["Architectures"] = json!(["x86_64"]);
+    shown["EphemeralStorage"] = json!({ "Size": 512 });
+    shown["TracingConfig"] = json!({ "Mode": "PassThrough" });
+    shown["LoggingConfig"] =
+        json!({ "LogFormat": "Text", "LogGroup": format!("/aws/lambda/{name}") });
 }
 
 /// What a function that is being made shows of itself.
@@ -295,19 +330,25 @@ fn of_making(making: &Making) -> Value {
         None => ("Pending", "The function is being created."),
         Some(why) => ("Failed", why.as_str()),
     };
-    json!({
+    let mut shown = json!({
         "FunctionName": spec.name,
         "FunctionArn": arn(&spec.name),
+        "Role": spec.role,
+        "Description": spec.description,
+        "CodeSha256": spec.code.sha256,
+        "CodeSize": spec.code.bytes,
+        "Environment": { "Variables": spec.env },
         "Runtime": spec.runtime,
         "Handler": spec.handler,
         "MemorySize": spec.memory_mib,
         "Timeout": spec.timeout.as_secs(),
-        "PackageType": if spec.zip.is_empty() { "Image" } else { "Zip" },
         "SnapStart": snap_start(spec.starts),
         "State": state,
         "StateReason": reason,
         "Version": "$LATEST",
-    })
+    });
+    and_always(&mut shown, &spec.name, &spec.runtime);
+    shown
 }
 
 fn snap_start(starts: Starts) -> Value {
@@ -328,12 +369,16 @@ fn of_function(daemon: &Daemon, function: &Function) -> Value {
     let mut shown = json!({
         "FunctionName": function.name,
         "FunctionArn": function.arn(),
+        "Role": function.role,
+        "Description": function.description,
+        "CodeSha256": function.sha256,
+        "CodeSize": function.bytes,
+        "RevisionId": function.point.to_string(),
         "Runtime": function.runtime,
         "Handler": function.handler,
         "MemorySize": function.memory_mib,
         "Timeout": function.timeout_ms / 1000,
         "LastModified": modified.and_then(|at| at.format(&Rfc3339).ok()),
-        "PackageType": if function.runtime.is_empty() { "Image" } else { "Zip" },
         "Environment": { "Variables": function.env },
         "SnapStart": snap_start(function.starts),
         "State": "Active",
@@ -343,6 +388,7 @@ fn of_function(daemon: &Daemon, function: &Function) -> Value {
     if let Some(reason) = reason {
         shown["LastUpdateStatusReason"] = reason.into();
     }
+    and_always(&mut shown, &function.name, &function.runtime);
     shown
 }
 
@@ -375,7 +421,7 @@ fn make(daemon: &Daemon, spec: Spec, status: StatusCode) -> Response {
     }
 }
 
-/// What a function was asked to be, but for its code: one that is there, or one that could not be made.
+/// What a function was asked to be: one that is there, with its code, or one that could not be made.
 fn asked_before(daemon: &Daemon, name: &str) -> Option<Create> {
     let of = |old: Spec| Create {
         function_name: old.name,
@@ -395,13 +441,13 @@ fn asked_before(daemon: &Daemon, name: &str) -> Option<Create> {
                 Starts::InFork => String::new(),
             },
         },
-        // It was accepted when the function was made.
-        tags: [
-            (STANDBY.to_owned(), format!("{}-{}", old.standby, old.standby_most.max(old.standby))),
-            (FAILURES.to_owned(), old.keeps.to_string()),
-            (REPEATS.0.to_owned(), REPEATS.1.to_owned()),
-        ]
-        .into(),
+        tags: old.tags,
+        role: old.role,
+        description: old.description,
+        code: Code {
+            had: old.code.on.is_some().then_some((old.image, old.code)),
+            ..Code::default()
+        },
         ..Create::default()
     };
     match daemon.pool.look(name) {
@@ -425,6 +471,121 @@ async fn update_code(State(daemon): Shared, Path(name): Path<String>, body: Byte
         Ok(spec) => make(&daemon, spec, StatusCode::OK),
         Err(why) => invalid(&why),
     }
+}
+
+/// What may be changed of a function without its code. What is not there stays.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Changes {
+    runtime: Option<String>,
+    handler: Option<String>,
+    timeout: Option<u64>,
+    memory_size: Option<u64>,
+    environment: Option<Environment>,
+    image_config: Option<ImageConfig>,
+    #[serde(default)]
+    layers: Vec<String>,
+    snap_start: Option<SnapStart>,
+    role: Option<String>,
+    description: Option<String>,
+}
+
+/// A new version with the code of the one before: the machine it is made in starts with a copy of that one's disk.
+async fn update_configuration(
+    State(daemon): Shared,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    let changes: Changes = match serde_json::from_slice(&body) {
+        Ok(changes) => changes,
+        Err(error) => return invalid(&format!("Could not parse request body: {error}")),
+    };
+    change(&daemon, plain(&name), StatusCode::OK, |old| {
+        if changes.runtime.is_some_and(|runtime| runtime != old.runtime) {
+            return Err("Another runtime is another image, without the function's code. Make the \
+                        function again"
+                .into());
+        }
+        Ok(Create {
+            handler: changes.handler.unwrap_or(old.handler),
+            timeout: changes.timeout.or(old.timeout),
+            memory_size: changes.memory_size.or(old.memory_size),
+            environment: changes.environment.unwrap_or(old.environment),
+            image_config: changes.image_config.unwrap_or(old.image_config),
+            snap_start: changes.snap_start.unwrap_or(old.snap_start),
+            role: changes.role.unwrap_or(old.role),
+            description: changes.description.unwrap_or(old.description),
+            layers: changes.layers,
+            ..old
+        })
+    })
+}
+
+fn change(
+    daemon: &Daemon,
+    name: &str,
+    status: StatusCode,
+    changed: impl FnOnce(Create) -> Result<Create, String>,
+) -> Response {
+    let Some(old) = asked_before(daemon, name) else { return no_function(name) };
+    if old.code.had.is_none() {
+        return invalid("The function could not be made, so there is no code to keep");
+    }
+    match changed(old).and_then(|asks| spec(asks, daemon.settings.network.clone())) {
+        Ok(spec) => make(daemon, spec, status),
+        Err(why) => invalid(&why),
+    }
+}
+
+async fn tags(State(daemon): Shared, Path(arn): Path<String>) -> Response {
+    match asked_before(&daemon, plain(&arn)) {
+        Some(function) => axum::Json(json!({ "Tags": function.tags })).into_response(),
+        None => no_function(plain(&arn)),
+    }
+}
+
+/// Tags are kept with the function's point, and mayfly's own say how it is run. So other tags are another version.
+async fn tag(State(daemon): Shared, Path(arn): Path<String>, body: Bytes) -> Response {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Tags {
+        tags: BTreeMap<String, String>,
+    }
+    match serde_json::from_slice(&body) {
+        Ok(Tags { tags }) => change(&daemon, plain(&arn), StatusCode::NO_CONTENT, |mut old| {
+            old.tags.extend(tags);
+            Ok(old)
+        }),
+        Err(error) => invalid(&format!("Could not parse request body: {error}")),
+    }
+}
+
+async fn untag(
+    State(daemon): Shared,
+    Path(arn): Path<String>,
+    Query(asks): Query<Vec<(String, String)>>,
+) -> Response {
+    change(&daemon, plain(&arn), StatusCode::NO_CONTENT, |mut old| {
+        old.tags.retain(|name, _| !asks.iter().any(|(is, key)| is == "tagKeys" && key == name));
+        Ok(old)
+    })
+}
+
+/// There is one version to call.
+async fn versions(State(daemon): Shared, Path(name): Path<String>) -> Response {
+    match shown(&daemon, plain(&name)) {
+        Some(shown) => axum::Json(json!({ "Versions": [shown] })).into_response(),
+        None => no_function(plain(&name)),
+    }
+}
+
+/// Nobody signs code here, which AWS says like this.
+async fn code_signing(State(daemon): Shared, Path(name): Path<String>) -> Response {
+    let name = plain(&name);
+    if shown(&daemon, name).is_none() {
+        return no_function(name);
+    }
+    axum::Json(json!({ "FunctionName": name, "CodeSigningConfigArn": "" })).into_response()
 }
 
 async fn list(State(daemon): Shared) -> Response {
@@ -452,10 +613,15 @@ async fn describe(State(daemon): Shared, Path(name): Path<String>) -> Response {
     let Some(shown) = shown(&daemon, name) else { return no_function(name) };
     let mut answer = json!({ "Configuration": shown });
     if let Some(function) = daemon.pool.get(name) {
-        answer["Code"] = json!({ "RepositoryType": "ECR", "ImageUri": function.image });
+        answer["Code"] = match function.runtime.is_empty() {
+            true => json!({ "RepositoryType": "ECR", "ImageUri": function.image }),
+            false => json!({ "RepositoryType": "S3" }),
+        };
+        answer["Tags"] = json!(function.tags);
         // Beyond AWS's API: what this function is on virtax.
         answer["Mayfly"] = json!({
             "Point": function.point.to_string(),
+            "Image": function.image,
             "InitMicros": function.init_micros,
             "Steps": function.steps,
             "Starts": function.starts,
@@ -626,11 +792,16 @@ mod tests {
         assert_eq!((made.cpus, made.standby, made.timeout.as_secs()), (2, 2, 3));
         assert_eq!(made.command, ["app.handler"]);
         assert_eq!(made.zip, b"PK\x05\x06");
+        assert_eq!((made.role.as_str(), made.code.bytes), ("r", 4));
+        assert_eq!(made.code.sha256.len(), 44);
+        assert!(made.code.on.is_none());
         assert_eq!(made.starts, Starts::InFork);
         assert_eq!((range("2"), range("1-6")), (Some((2, 2)), Some((1, 6))));
         assert_eq!((range("6-1"), range("many"), range("-")), (None, None, None));
         assert!(asks(r#"{"FunctionName":"f","Code":{"S3Bucket":"b"}}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{}}"#).is_err());
+        let arm = r#"{"FunctionName":"f","Code":{"ImageUri":"i"},"Architectures":["arm64"]}"#;
+        assert!(asks(arm).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{"ImageUri":"i"},"MemorySize":64}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{"ImageUri":"i"}}"#).is_ok());
     }

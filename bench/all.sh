@@ -11,10 +11,10 @@
 #            many as mayfly finds worth it
 #   faults   what KVM had to do for one request, counted. Only on the worker itself, with sudo, and only when asked for
 # Needs what tests/acceptance.sh needs, and a daemon with --urls.
-# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 4 8 12" SECONDS_EACH=15
+# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 4 5 6 8" SECONDS_EACH=15
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd) base=${AWS_ENDPOINT_URL_LAMBDA:?}
-rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5} rates=${RATES:-1 2 4 8 12} each=${SECONDS_EACH:-15}
+rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5} rates=${RATES:-1 2 4 5 6 8} each=${SECONDS_EACH:-15}
 export AWS_PAGER="" MAYFLY=$base
 snap="--snap-start ApplyOn=PublishedVersions"
 work=$(mktemp -d)
@@ -113,7 +113,7 @@ at_rate() { # NAME RATE FILE: sends the requests when they are due, and waits fo
         curl -s --noproxy '*' -o /dev/null -w '%{http_code} %{time_total}\n' "$base/_/$1/" > "$work/one.$n" &
     done
     wait
-    cat "$work"/one.* | awk '{ print ($1 == 200), $2 * 1000 }' > "$3"
+    cat "$work"/one.* | awk '{ print $1, $2 * 1000 }' > "$3"
     rm "$work"/one.*
 }
 # shellcheck disable=SC2086
@@ -124,9 +124,9 @@ load() {
     for kind in python python-many; do
         for rate in $rates; do
             at_rate "bench-$kind" "$rate" "$work/load"
-            grep '^1' "$work/load" > "$work/load.good" || true
+            grep '^200 ' "$work/load" > "$work/load.good" || true
             row "${kind/python-many/standby 1-8} $rate/s" "$work/load.good" 2
-            ! grep -q '^0' "$work/load" || echo "    refused or failed: $(grep -c '^0' "$work/load")"
+            grep -v '^200 ' "$work/load" | cut -d' ' -f1 | sort | uniq -c | awk '{ print "    answered " $2 ": " $1 }' || true
             sleep 5
         done
     done
