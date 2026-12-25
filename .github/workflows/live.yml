@@ -1,0 +1,48 @@
+# mayfly on a real virtax cluster of one, made from nothing on one of GitHub's runners. What the tests and the
+# measurements print is the summary of the run.
+name: live
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "bench/results*.txt", "demo/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+
+  live:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { does: acceptance, runs: tests/acceptance.sh }
+          - { does: bench, runs: bench/all.sh cold turns heavy standby burst faults }
+    name: ${{ matrix.does }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ci/cluster.sh
+      - name: ${{ matrix.runs }}
+        run: |
+          set -o pipefail
+          . ~/mayfly.env
+          { echo "$(nproc) processors ($(lscpu | sed -n 's/^Model name: *//p')), $(free -g | awk '/^Mem/ { print $2 }') GB, Linux $(uname -r), virtax $(sed -n 's/^version = "\(.*\)"/\1/p' ~/virtax/cluster.toml | head -1), commit ${GITHUB_SHA::7}"; echo; } | tee told
+          code=0; ${{ matrix.runs }} 2>&1 | tee -a told || code=$?
+          { echo "## ${{ matrix.does }}"; echo '```'; cat told; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - if: failure()
+        run: sudo journalctl -u mayfly -u mayfly-registry -u virtax-worker -u virtax-control --no-pager -o short-precise | tail -200

@@ -7,6 +7,7 @@
 #   heavy    a function that is slow to start, with SnapStart and without, one request at a time
 #   standby  functions with a fork waiting, one request at a time
 #   burst    1, 2, 4 and 8 requests at once, to a function with no fork waiting
+#   faults   what KVM had to do for one request, counted. Only on the worker itself, with sudo, and only when asked for
 # Needs what tests/acceptance.sh needs, and a daemon with --urls.
 # usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5
 set -euo pipefail
@@ -100,6 +101,14 @@ burst() {
     title "burst: requests at once, no fork waiting"
     for many in 1 2 4 8; do row "$many at once" "$work/burst.$many" 2; done
     echo "  failed: $(cat "$work"/burst.* | awk '$1 != 1' | wc -l)"
+}
+
+# shellcheck disable=SC2086
+faults() {
+    make rust provided.al2023 bootstrap bare 256 $snap; make python $python; make python-snap $python $snap; make node $node
+    make table $table; make table-snap $table $snap
+    printf '\n## faults: what KVM did for one request, the mean of 5\n'
+    sudo env MAYFLY="$base" "$here/bench/faults.sh" 5 bench-rust bench-python bench-python-snap bench-node bench-table bench-table-snap
 }
 
 [ $# -gt 0 ] || set -- cold turns heavy standby burst
