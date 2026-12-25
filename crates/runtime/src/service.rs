@@ -92,6 +92,7 @@ async fn follow(
         }
     });
     let mut asking: Option<oneshot::Sender<()>> = None;
+    let mut ended = false;
     loop {
         tokio::select! {
             frame = frames.recv() => match frame {
@@ -107,12 +108,17 @@ async fn follow(
                         "Runtime.ExitError",
                         format!("Error: Runtime exited with error: {how}"),
                     ));
-                    return Ok(());
+                    // The connection stays: the parent ends with it, and the machine with the parent.
+                    ended = true;
                 }
                 Some((kind, _)) => return Err(io::Error::other(format!("a frame of kind {kind}"))),
+                None if ended => return Ok(()),
                 None => return Err(io::ErrorKind::UnexpectedEof.into()),
             },
-            Some(ask) = asks.recv(), if asking.is_none() => {
+            Some(ask) = asks.recv(), if asking.is_none() => if ended {
+                // The parent handed on everything before it said that the function ended.
+                let _ = ask.send(());
+            } else {
                 hears.write_all(b"?").await?;
                 asking = Some(ask);
             }

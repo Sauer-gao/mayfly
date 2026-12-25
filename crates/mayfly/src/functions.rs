@@ -12,7 +12,8 @@ use mayfly_wire::v1::{
 };
 use mayfly_wire::{BEGIN, CHUNK, INVOKE, PROGRAM, READY, SERVICE};
 use prost::Message;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio_stream::StreamExt;
 use virtax::{
     Arrival, Bytes as Memory, Client, DiskId, DiskState, MachineId, Net, NetworkId, PointId,
@@ -64,38 +65,18 @@ fn other(what: impl Into<String>) -> Problem {
     Problem::Other(what.into())
 }
 
-/// Where a function's program starts: before its point is taken, or in every fork of it.
+/// Where a function's program starts: in every fork, or once, before its point is taken. The second is Lambda's
+/// SnapStart, and asked for as such.
 ///
 /// Started before, a fork has nothing left to do but answer. It also has everything else the program had then: the state
 /// of a random number generator in its memory too, which gives the same numbers in every fork. A program that starts in
 /// its fork shares nothing but the machine's own start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Starts {
-    #[default]
     BeforePoint,
+    #[default]
     InFork,
-}
-
-impl std::str::FromStr for Starts {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "before-point" => Ok(Self::BeforePoint),
-            "in-fork" => Ok(Self::InFork),
-            _ => Err(format!("{text:?} is neither before-point nor in-fork")),
-        }
-    }
-}
-
-impl fmt::Display for Starts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::BeforePoint => "before-point",
-            Self::InFork => "in-fork",
-        })
-    }
 }
 
 /// What a function is made of.
@@ -120,34 +101,69 @@ pub struct Spec {
     pub handler: String,
 }
 
-/// One version of a function, ready to be forked.
-#[derive(Clone, Debug, Serialize)]
-pub struct Function {
+/// What a point says of the function it is of, in its labels. The cluster keeps the points, and nothing else is kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Kept {
     pub name: String,
     pub version: u64,
-    #[serde(serialize_with = "shown")]
-    pub point: PointId,
-    #[serde(skip)]
-    boot: DiskId,
-    #[serde(skip)]
-    network: Option<NetworkId>,
     pub image: String,
-    pub runtime: String,
-    pub handler: String,
+    pub entrypoint: Vec<String>,
+    pub command: Vec<String>,
+    /// The names of the variables the function was given. The machine has their values.
+    pub env: Vec<String>,
     pub memory_mib: u64,
     pub timeout_ms: u64,
     pub standby: usize,
     pub starts: Starts,
-    /// How long its program took to start: what every request after the first is spared.
+    pub runtime: String,
+    pub handler: String,
+    /// How long its program took to start: what every request is spared when it started before the point.
     pub init_micros: u64,
-    #[serde(skip)]
+}
+
+/// The longest value of a label, in characters, and the most labels these may take of the 64 a point has.
+const LONGEST: usize = 255;
+const PARTS: usize = 48;
+
+impl Kept {
+    /// It in labels: its JSON, cut into as many as it takes.
+    fn labels(&self) -> Result<Vec<(String, String)>, Problem> {
+        let text: Vec<char> = json!(self).to_string().chars().collect();
+        let parts = text.chunks(LONGEST).map(|part| part.iter().collect());
+        let labels: Vec<_> =
+            parts.enumerate().map(|(n, part)| (format!("mayfly-kept-{n}"), part)).collect();
+        match labels.len() {
+            0..=PARTS => Ok(labels),
+            _ => Err(other(format!(
+                "the function's command and the names of its variables take over {} characters",
+                PARTS * LONGEST
+            ))),
+        }
+    }
+
+    fn read(labels: &BTreeMap<String, String>) -> Option<Self> {
+        let parts = (0..PARTS).map_while(|n| labels.get(&format!("mayfly-kept-{n}")));
+        serde_json::from_str(&parts.map(String::as_str).collect::<String>()).ok()
+    }
+}
+
+/// One version of a function, ready to be forked.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub kept: Kept,
+    pub point: PointId,
+    boot: DiskId,
+    network: Option<NetworkId>,
     pub made: Option<SystemTime>,
-    #[serde(skip)]
     pub env: BTreeMap<String, String>,
 }
 
-fn shown<T: fmt::Display, S: serde::Serializer>(id: &T, to: S) -> Result<S::Ok, S::Error> {
-    to.collect_str(id)
+impl std::ops::Deref for Function {
+    type Target = Kept;
+
+    fn deref(&self) -> &Kept {
+        &self.kept
+    }
 }
 
 impl Function {
@@ -155,38 +171,46 @@ impl Function {
         arn(&self.name)
     }
 
+    /// What it was made of, but for its code.
+    pub fn spec(&self) -> Spec {
+        Spec {
+            name: self.name.clone(),
+            image: self.image.clone(),
+            command: self.command.clone(),
+            entrypoint: self.entrypoint.clone(),
+            zip: Vec::new(),
+            env: self.env.clone(),
+            memory_mib: self.memory_mib,
+            cpus: 0,
+            timeout: Duration::from_millis(self.timeout_ms),
+            standby: self.standby,
+            network: self.network.clone(),
+            starts: self.starts,
+            runtime: self.runtime.clone(),
+            handler: self.handler.clone(),
+        }
+    }
+
     fn of(point: virtax::Point) -> Option<Self> {
-        let label = |name: &str| point.labels.get(name).cloned().unwrap_or_default();
+        let kept = Kept::read(&point.labels)?;
         let boot = point.disk("boot")?.clone();
         let network = point.shape.nets().next().map(|net| net.network.clone());
+        let text = |value: &virtax::EnvValue| match value {
+            virtax::EnvValue::Text(text) => Some(text.clone()),
+            _ => None,
+        };
+        // The machine has the image's variables and Lambda's too. The function's own are the ones it was given.
         let env = point.inside.as_ref().map(|inside| {
-            let text = |value: &virtax::EnvValue| match value {
-                virtax::EnvValue::Text(text) => Some(text.clone()),
-                _ => None,
-            };
-            // The machine has the image's variables and Lambda's too. The function's own are the ones it was given.
-            let own = label("mayfly-env");
-            let own: Vec<_> = own.split(' ').collect();
-            let vars =
-                inside.environment.env.iter().filter(|(name, _)| own.contains(&name.as_str()));
+            let vars = inside.environment.env.iter().filter(|(name, _)| kept.env.contains(name));
             vars.filter_map(|(name, value)| Some((name.clone(), text(value)?))).collect()
         });
         Some(Self {
-            name: label("mayfly-name"),
-            version: label("mayfly-version").parse().ok()?,
             boot,
             network,
-            image: label("mayfly-image"),
-            runtime: label("mayfly-runtime"),
-            handler: label("mayfly-handler"),
-            memory_mib: label("mayfly-memory").parse().ok()?,
-            timeout_ms: label("mayfly-timeout").parse().ok()?,
-            standby: label("mayfly-standby").parse().ok()?,
-            starts: label("mayfly-starts").parse().ok()?,
-            init_micros: label("mayfly-init").parse().unwrap_or_default(),
             made: point.made,
             env: env.unwrap_or_default(),
             point: point.id,
+            kept,
         })
     }
 }
@@ -357,23 +381,26 @@ impl Functions {
         let init = if hold { Duration::ZERO } else { self.ready(machine).await? };
         made.init_ms = init.as_millis() as u64;
         let began = Instant::now();
-        let labels = [
-            (ROLE, FUNCTION.to_owned()),
-            ("mayfly-name", spec.name.clone()),
-            ("mayfly-version", version.to_string()),
-            ("mayfly-image", spec.image.clone()),
-            ("mayfly-runtime", spec.runtime.clone()),
-            ("mayfly-handler", spec.handler.clone()),
-            ("mayfly-memory", spec.memory_mib.to_string()),
-            ("mayfly-timeout", spec.timeout.as_millis().to_string()),
-            ("mayfly-standby", spec.standby.to_string()),
-            ("mayfly-starts", spec.starts.to_string()),
-            ("mayfly-init", init.as_micros().to_string()),
-            ("mayfly-env", spec.env.keys().cloned().collect::<Vec<_>>().join(" ")),
-        ];
+        let kept = Kept {
+            name: spec.name.clone(),
+            version,
+            image: spec.image.clone(),
+            entrypoint: spec.entrypoint.clone(),
+            command: spec.command.clone(),
+            env: spec.env.keys().cloned().collect(),
+            memory_mib: spec.memory_mib,
+            timeout_ms: spec.timeout.as_millis() as u64,
+            standby: spec.standby,
+            starts: spec.starts,
+            runtime: spec.runtime.clone(),
+            handler: spec.handler.clone(),
+            init_micros: init.as_micros() as u64,
+        };
+        // By the first two a point is found. The rest say what it is.
         let mut capture = self.client.machine(machine).capture().name(name);
-        for (key, value) in labels {
-            capture = capture.label(key, value);
+        capture = capture.label(ROLE, FUNCTION).label("mayfly-name", &spec.name);
+        for (key, value) in kept.labels()? {
+            capture = capture.label(&key, value);
         }
         let point = in_time("taking the function's point", capture.wait()).await?;
         made.capture_ms = since(began);
@@ -514,7 +541,7 @@ impl Functions {
 
     async fn versions(&self, name: &str) -> Result<Vec<(u64, PointId)>, Problem> {
         let points = self.client.points().list().label(ROLE, FUNCTION).label("mayfly-name", name);
-        let version = |point: &virtax::Point| point.labels.get("mayfly-version")?.parse().ok();
+        let version = |point: &virtax::Point| Some(Kept::read(&point.labels)?.version);
         Ok(points.await?.into_iter().map(|p| (version(&p).unwrap_or(0), p.id)).collect())
     }
 
@@ -548,17 +575,51 @@ fn since(began: Instant) -> u64 {
 /// <https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html>
 fn lambda_env(spec: &Spec, version: u64) -> BTreeMap<String, String> {
     let name = &spec.name;
+    let initialization = match spec.starts {
+        Starts::BeforePoint => "snap-start",
+        Starts::InFork => "on-demand",
+    };
     [
         ("AWS_LAMBDA_FUNCTION_NAME", name.clone()),
         ("AWS_LAMBDA_FUNCTION_VERSION", version.to_string()),
         ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", spec.memory_mib.to_string()),
         ("AWS_LAMBDA_LOG_GROUP_NAME", format!("/aws/lambda/{name}")),
         ("AWS_LAMBDA_LOG_STREAM_NAME", format!("{name}/{version}")),
-        // The runtimes that know this value run their snapshot hooks for it. The others do not look.
-        ("AWS_LAMBDA_INITIALIZATION_TYPE", "snap-start".to_owned()),
+        // The runtimes that know snap-start run their snapshot hooks for it. The others do not look.
+        ("AWS_LAMBDA_INITIALIZATION_TYPE", initialization.to_owned()),
         ("AWS_REGION", "local".to_owned()),
         ("AWS_DEFAULT_REGION", "local".to_owned()),
     ]
     .map(|(name, value)| (name.to_owned(), value))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_point_says_of_its_function() {
+        let kept = |variables: usize| Kept {
+            name: "f".into(),
+            version: 7,
+            image: "public.ecr.aws/lambda/python:3.13".into(),
+            entrypoint: Vec::new(),
+            command: vec!["app.händler".into(), "\"quoted\"".into()],
+            env: (0..variables).map(|n| format!("A_VARIABLE_OF_THE_FUNCTION_{n}")).collect(),
+            memory_mib: 128,
+            timeout_ms: 3000,
+            standby: 1,
+            starts: Starts::BeforePoint,
+            runtime: "python3.13".into(),
+            handler: "app.händler".into(),
+            init_micros: 5,
+        };
+        let labels = kept(40).labels().unwrap();
+        assert!(labels.len() > 4 && labels.iter().all(|(_, part)| part.chars().count() <= 255));
+        let read = Kept::read(&labels.into_iter().collect()).unwrap();
+        assert_eq!(json!(read), json!(kept(40)));
+        assert!(kept(1000).labels().is_err());
+        assert!(Kept::read(&BTreeMap::new()).is_none());
+    }
 }

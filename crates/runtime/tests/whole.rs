@@ -28,7 +28,7 @@ id() { tr -d '\r' < "$TMP/headers" | sed -n 's/^lambda-runtime-aws-request-id: /
 "#;
 
 struct Machine {
-    _processes: [Child; 2],
+    processes: [Child; 2],
     _place: tempfile::TempDir,
     place: PathBuf,
     channel: Channel,
@@ -68,7 +68,7 @@ impl Machine {
             start(Command::new(PROGRAM).args(["run", "--", "sh"]).arg(dir.join("bootstrap")));
         let service = start(Command::new(PROGRAM).arg(&socket));
         let channel = reach(socket).await;
-        Self { _processes: [service, parent], place: dir, _place: place, channel }
+        Self { processes: [service, parent], place: dir, _place: place, channel }
     }
 
     async fn begin(&self, zip: Vec<Vec<u8>>) -> Result<u32, tonic::Status> {
@@ -205,7 +205,7 @@ async fn fails_before_it_starts() {
 }
 
 async fn dies_at_work() {
-    let machine = Machine::start("next; echo last words; kill -9 $$").await;
+    let mut machine = Machine::start("next; echo last words; kill -9 $$").await;
     let began = Instant::now();
     let (_, end) = machine.invoke(b"{}", 5000).await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(2));
@@ -215,6 +215,9 @@ async fn dies_at_work() {
             .contains("RequestId: the-id Error: Runtime exited with error: signal 9")
     );
     assert_eq!(text(&end.log), "last words\n");
+    // The parent is the machine's command, and virtax stops a machine when that ends: it has to outlive the answer.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(machine.processes[1].try_wait().unwrap().is_none());
 }
 
 async fn runs_out_of_time() {

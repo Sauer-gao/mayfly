@@ -117,6 +117,9 @@ fn watch(program: &OsString, args: &[OsString]) -> io::Result<ExitStatus> {
         if ready[1] {
             let status = child.wait()?;
             say(&mut service, ENDED, describe(status).as_bytes())?;
+            // Virtax stops a machine when its command ends. Whoever waits for the function has still to be told how
+            // it ended, so this stays until the machine is stopped.
+            let _ = io::copy(&mut service, &mut io::sink());
             return Ok(status);
         }
         if asked {

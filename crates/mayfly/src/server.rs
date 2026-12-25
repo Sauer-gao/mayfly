@@ -174,14 +174,29 @@ struct Create {
     environment: Environment,
     image_config: ImageConfig,
     layers: Vec<String>,
+    snap_start: SnapStart,
     tags: BTreeMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct SnapStart {
+    apply_on: String,
 }
 
 /// The tag that says how many forks of a function wait ahead of requests.
 const STANDBY: &str = "mayfly:standby";
 
-/// The tag that says where a function's program starts: before-point, which is the default, or in-fork.
-const STARTS: &str = "mayfly:starts";
+/// What SnapStart applies to when it is on. Every version is a published one here.
+const PUBLISHED: &str = "PublishedVersions";
+
+/// The tag without which a Node function has no SnapStart, and the value it takes.
+const REPEATS: (&str, &str) = ("mayfly:repeats-randomness", "accepted");
+
+/// Node seeds its random numbers as it starts, in its own memory, and nothing in it asks for new ones after a restore.
+const NODE_REPEATS: &str = "With SnapStart, every request of a Node function would get the same crypto.randomUUID(), \
+    crypto.randomBytes(), crypto.getRandomValues(), Math.random() and TLS secrets. Lambda has no SnapStart for Node. \
+    If the function needs none of these, say so with the tag mayfly:repeats-randomness=accepted";
 
 /// The image AWS publishes for a runtime of Lambda's.
 fn base_image(runtime: &str) -> Option<String> {
@@ -221,8 +236,15 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     }
     let standby = asks.tags.get(STANDBY).map_or(Ok(0), |tag| tag.parse());
     let standby = standby.map_err(|_| format!("the tag {STANDBY} is a number"))?;
-    let starts = asks.tags.get(STARTS).map_or(Ok(Starts::default()), |tag| tag.parse());
-    let starts = starts.map_err(|why| format!("the tag {STARTS}: {why}"))?;
+    let starts = match asks.snap_start.apply_on.as_str() {
+        "" | "None" => Starts::InFork,
+        PUBLISHED => Starts::BeforePoint,
+        other => return Err(format!("SnapStart applies on {PUBLISHED} or None, not {other:?}")),
+    };
+    let accepted = asks.tags.get(REPEATS.0).is_some_and(|tag| tag == REPEATS.1);
+    if starts == Starts::BeforePoint && asks.runtime.starts_with("nodejs") && !accepted {
+        return Err(NODE_REPEATS.into());
+    }
     let command = match asks.image_config.command {
         command if command.is_empty() && !zip.is_empty() => vec![asks.handler.clone()],
         command => command,
@@ -261,10 +283,18 @@ fn of_making(making: &Making) -> Value {
         "MemorySize": spec.memory_mib,
         "Timeout": spec.timeout.as_secs(),
         "PackageType": if spec.zip.is_empty() { "Image" } else { "Zip" },
+        "SnapStart": snap_start(spec.starts),
         "State": state,
         "StateReason": reason,
         "Version": "$LATEST",
     })
+}
+
+fn snap_start(starts: Starts) -> Value {
+    match starts {
+        Starts::BeforePoint => json!({ "ApplyOn": PUBLISHED, "OptimizationStatus": "On" }),
+        Starts::InFork => json!({ "ApplyOn": "None", "OptimizationStatus": "Off" }),
+    }
 }
 
 fn of_function(daemon: &Daemon, function: &Function) -> Value {
@@ -285,7 +315,7 @@ fn of_function(daemon: &Daemon, function: &Function) -> Value {
         "LastModified": modified.and_then(|at| at.format(&Rfc3339).ok()),
         "PackageType": if function.runtime.is_empty() { "Image" } else { "Zip" },
         "Environment": { "Variables": function.env },
-        "SnapStart": { "ApplyOn": "PublishedVersions", "OptimizationStatus": "On" },
+        "SnapStart": snap_start(function.starts),
         "State": "Active",
         "LastUpdateStatus": update,
         "Version": function.version.to_string(),
@@ -325,27 +355,51 @@ fn make(daemon: &Daemon, spec: Spec, status: StatusCode) -> Response {
     }
 }
 
-async fn update_code(State(daemon): Shared, Path(name): Path<String>, body: Bytes) -> Response {
-    let Some(old) = daemon.pool.get(plain(&name)) else { return no_function(plain(&name)) };
-    let code: Code = match serde_json::from_slice(&body) {
-        Ok(code) => code,
-        Err(error) => return invalid(&format!("Could not parse request body: {error}")),
-    };
-    let asks = Create {
-        function_name: old.name.clone(),
-        runtime: old.runtime.clone(),
-        handler: old.handler.clone(),
-        code,
-        timeout: Some(old.timeout_ms / 1000),
+/// What a function was asked to be, but for its code: one that is there, or one that could not be made.
+fn asked_before(daemon: &Daemon, name: &str) -> Option<Create> {
+    let of = |old: Spec| Create {
+        function_name: old.name,
+        // The handler is the command of code that comes in a zip file.
+        image_config: match old.runtime.is_empty() {
+            true => ImageConfig { entry_point: old.entrypoint, command: old.command },
+            false => ImageConfig { entry_point: old.entrypoint, ..ImageConfig::default() },
+        },
+        runtime: old.runtime,
+        handler: old.handler,
+        timeout: Some(old.timeout.as_secs()),
         memory_size: Some(old.memory_mib),
-        environment: Environment { variables: old.env.clone() },
+        environment: Environment { variables: old.env },
+        snap_start: SnapStart {
+            apply_on: match old.starts {
+                Starts::BeforePoint => PUBLISHED.to_owned(),
+                Starts::InFork => String::new(),
+            },
+        },
+        // It was accepted when the function was made.
         tags: [
             (STANDBY.to_owned(), old.standby.to_string()),
-            (STARTS.to_owned(), old.starts.to_string()),
+            (REPEATS.0.to_owned(), REPEATS.1.to_owned()),
         ]
         .into(),
         ..Create::default()
     };
+    match daemon.pool.get(name) {
+        Some(function) => Some(of(function.spec())),
+        None => Some(of((*daemon.pool.making(name)?.spec).clone())),
+    }
+}
+
+async fn update_code(State(daemon): Shared, Path(name): Path<String>, body: Bytes) -> Response {
+    let name = plain(&name);
+    let Some(mut asks) = asked_before(&daemon, name) else { return no_function(name) };
+    let code: Code = match serde_json::from_slice(&body) {
+        Ok(code) => code,
+        Err(error) => return invalid(&format!("Could not parse request body: {error}")),
+    };
+    if code.image_uri.is_none() && asks.runtime.is_empty() {
+        return invalid("The function is an image. Its code is an ImageUri");
+    }
+    asks.code = code;
     match spec(asks, daemon.settings.network.clone()) {
         Ok(spec) => make(&daemon, spec, StatusCode::OK),
         Err(why) => invalid(&why),
@@ -405,15 +459,20 @@ pub fn log(id: &str, reply: &Reply) -> String {
     let wrote = String::from_utf8_lossy(&end.log);
     let gap = if wrote.is_empty() || wrote.ends_with('\n') { "" } else { "\n" };
     let ms = end.micros as f64 / 1000.0;
+    // As Lambda does, this says nothing of a wait when there was none.
+    let waited = match (function.starts, reply.waited().as_secs_f64() * 1000.0) {
+        (_, 0.0) => String::new(),
+        (Starts::BeforePoint, ms) => format!("Restore Duration: {ms:.2} ms\t"),
+        (Starts::InFork, ms) => format!("Init Duration: {ms:.2} ms\t"),
+    };
     format!(
         "START RequestId: {id} Version: {}\n{wrote}{gap}END RequestId: {id}\nREPORT RequestId: {id}\t\
          Duration: {ms:.2} ms\tBilled Duration: {} ms\tMemory Size: {} MB\tMax Memory Used: {} MB\t\
-         Restore Duration: {:.2} ms\n",
+         {waited}\n",
         function.version,
         ms.ceil(),
         function.memory_mib,
         end.memory_used / (1024 * 1024),
-        reply.waited().as_secs_f64() * 1000.0,
     )
 }
 
@@ -547,9 +606,26 @@ mod tests {
         assert_eq!((made.cpus, made.standby, made.timeout.as_secs()), (2, 2, 3));
         assert_eq!(made.command, ["app.handler"]);
         assert_eq!(made.zip, b"PK\x05\x06");
+        assert_eq!(made.starts, Starts::InFork);
         assert!(asks(r#"{"FunctionName":"f","Code":{"S3Bucket":"b"}}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{}}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{"ImageUri":"i"},"MemorySize":64}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{"ImageUri":"i"}}"#).is_ok());
+    }
+
+    #[test]
+    fn a_point_of_node_is_only_for_who_knows_it_repeats() {
+        let asks = |runtime: &str, on: &str, tags: Value| {
+            let asks = json!({ "FunctionName": "f", "Runtime": runtime, "Handler": "h", "Tags": tags,
+                "Code": { "ZipFile": "UEsFBg==" }, "SnapStart": { "ApplyOn": on } });
+            spec(serde_json::from_value(asks).unwrap(), None).map(|spec| spec.starts)
+        };
+        assert_eq!(asks("python3.13", PUBLISHED, json!({})), Ok(Starts::BeforePoint));
+        assert_eq!(asks("python3.13", "None", json!({})), Ok(Starts::InFork));
+        assert!(asks("python3.13", "Always", json!({})).is_err());
+        assert_eq!(asks("nodejs22.x", "None", json!({})), Ok(Starts::InFork));
+        assert_eq!(asks("nodejs22.x", PUBLISHED, json!({})), Err(NODE_REPEATS.to_owned()));
+        let accepted = json!({ REPEATS.0: REPEATS.1 });
+        assert_eq!(asks("nodejs22.x", PUBLISHED, accepted), Ok(Starts::BeforePoint));
     }
 }

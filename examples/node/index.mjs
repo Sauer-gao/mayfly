@@ -1,4 +1,4 @@
-// The same as examples/python, on Node. Lambda has no SnapStart for Node; a fork does not care.
+// The same as examples/python, on Node.
 import { existsSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 

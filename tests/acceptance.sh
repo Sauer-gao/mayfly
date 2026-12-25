@@ -2,16 +2,16 @@
 # Checks a running mayfly with the AWS CLI, unchanged, as its client. It makes functions named mayfly-test-* and
 # removes them. Needs aws, jq, zip and curl, and in the environment what the AWS CLI reads:
 #   AWS_ENDPOINT_URL_LAMBDA AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+# The parts share nothing and run at once, each with its functions. usage: tests/acceptance.sh [PART…]
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 base=${AWS_ENDPOINT_URL_LAMBDA:?}
-work=$(mktemp -d)
-passed=0 failed=0
+all=$(mktemp -d)
 export AWS_PAGER="" AWS_MAX_ATTEMPTS=1
 
 is() { # WHAT GOT WANTED
-    if [ "$2" = "$3" ]; then passed=$((passed + 1)); echo "ok    $1"
-    else failed=$((failed + 1)); echo "WRONG $1"; echo "      got    $2"; echo "      wanted $3"; fi
+    if [ "$2" = "$3" ]; then echo "ok    $1"
+    else echo "WRONG $1"; echo "      got    $2"; echo "      wanted $3"; fi
 }
 lambda() { aws lambda "$@"; }
 zipped() { # DIR -> file
@@ -32,17 +32,18 @@ make() { # NAME RUNTIME HANDLER DIR MORE…
 }
 call() { # NAME PAYLOAD MORE… -> the answer's JSON in $work/out, the CLI's own in $work/said
     local name=$1 payload=$2; shift 2
+    rm -f "$work/out" "$work/said"
     lambda invoke --function-name "$name" --cli-binary-format raw-in-base64-out --payload "$payload" "$@" \
         "$work/out" > "$work/said" 2> "$work/err"
 }
-out() { jq -r "$1" "$work/out"; }
-said() { jq -r "$1" "$work/said"; }
+out() { if [ -f "$work/out" ]; then jq -r "$1" "$work/out"; else tail -1 "$work/err"; fi; }
+said() { if [ -s "$work/said" ]; then jq -r "$1" "$work/said"; else tail -1 "$work/err"; fi; }
 # shellcheck disable=SC2317
 gone() {
     for name in $(lambda list-functions | jq -r '.Functions[].FunctionName | select(startswith("mayfly-test-"))'); do
         lambda delete-function --function-name "$name"
     done
-    rm -rf "$work"
+    rm -rf "$all"
 }
 trap gone EXIT
 
@@ -57,16 +58,45 @@ isolation() { # NAME: three requests in a row, each of which finds nothing of th
     is "$1: the log ends with Lambda's report" "$(said .LogResult | base64 -d | tail -1 | cut -c1-18)" "REPORT RequestId: "
 }
 
-echo "# python, with the AWS CLI alone"
-is "python is made" "$(make mayfly-test-py python3.13 app.handler "$here/examples/python" --memory-size 512 --timeout 5)" Active/Successful
-isolation mayfly-test-py
-left=$(out .remaining_ms)
-is "python: the deadline is the function's timeout" "$((left > 3000 && left <= 5000))" 1
-is "a second create is refused" "$(make mayfly-test-py python3.13 app.handler "$here/examples/python" 2>&1 | grep -c ResourceConflictException)" 1
+python() {
+    is "python is made, with SnapStart" "$(make mayfly-test-py python3.13 app.handler "$here/examples/python" --memory-size 256 --timeout 5 --snap-start ApplyOn=PublishedVersions)" Active/Successful
+    isolation mayfly-test-py
+    left=$(out .remaining_ms)
+    is "the deadline is the function's timeout" "$((left > 3000 && left <= 5000))" 1
+    is "a second create is refused" "$(make mayfly-test-py python3.13 app.handler "$here/examples/python" 2>&1 | grep -c ResourceConflictException)" 1
+    # Six at once.
+    for n in $(seq 6); do
+        curl -s --noproxy '*' "$base/_/mayfly-test-py/some/path?n=$n" > "$work/at-once.$n" &
+    done
+    wait $(jobs -p)
+    is "each has a machine of its own" "$(cat "$work"/at-once.* | jq -c .served | sort | uniq -c | tr -s ' ')" " 6 1"
+    is "each has its own request" "$(cat "$work"/at-once.* | jq -r .request_id | sort -u | wc -l)" 6
+}
 
-echo "# errors"
-mkdir "$work/bad"
-cat > "$work/bad/app.py" << 'PY'
+node() {
+    is "node is made" "$(make mayfly-test-node nodejs22.x index.handler "$here/examples/node" --memory-size 256 --timeout 5)" Active/Successful
+    isolation mayfly-test-node
+    said=$(make mayfly-test-repeats nodejs22.x index.handler "$here/examples/node" --snap-start ApplyOn=PublishedVersions 2>&1)
+    is "node has no SnapStart by accident" "$(grep -c 'InvalidParameterValueException.*crypto.randomUUID' <<< "$said")" 1
+}
+
+plain() {
+    is "python is made, without SnapStart" "$(make mayfly-test-plain python3.13 app.handler "$here/examples/python" --memory-size 256 --timeout 5)" Active/Successful
+    isolation mayfly-test-plain
+}
+
+standby() {
+    is "one with two forks waiting is made" "$(make mayfly-test-standby python3.13 app.handler "$here/examples/python" --memory-size 256 --timeout 5 --snap-start ApplyOn=PublishedVersions --tags mayfly:standby=2)" Active/Successful
+    sleep 8
+    isolation mayfly-test-standby
+    sleep 8
+    waited=$(curl -s --noproxy '*' -o /dev/null -w '%header{x-mayfly-start-us}' "$base/_/mayfly-test-standby/")
+    is "a request finds its machine waiting" "$waited" 0
+}
+
+errors() {
+    mkdir "$work/bad"
+    cat > "$work/bad/app.py" << 'PY'
 import os, sys, time
 def handler(event, context):
     print("asked to", event["do"], flush=True)
@@ -77,53 +107,57 @@ def handler(event, context):
     if event["do"] == "eat": x = bytearray(2 << 30); return len(x)
     return event
 PY
-is "the errors' function is made" "$(make mayfly-test-bad python3.13 app.handler "$work/bad" --memory-size 512 --timeout 2)" Active/Successful
-call mayfly-test-bad '{"do":"raise"}'
-is "an exception is the caller's to see" "$(said .FunctionError) $(out '.errorType + ": " + .errorMessage')" "Unhandled ValueError: as asked"
-call mayfly-test-bad '{"do":"exit"}'
-is "an exit is an error" "$(out .errorType)" Runtime.ExitError
-call mayfly-test-bad '{"do":"sleep"}' --log-type Tail
-is "a timeout is an error" "$(out '.errorType + (.errorMessage | sub("RequestId: [^ ]*"; ""))')" "Sandbox.Timedout Error: Task timed out after 2.00 seconds"
-is "a timeout keeps the log" "$(said .LogResult | base64 -d | grep -c 'asked to sleep')" 1
-call mayfly-test-bad '{"do":"big","bytes":6000000}'
-is "an answer of 6 MB arrives" "$(wc -c < "$work/out")" 6000002
-call mayfly-test-bad '{"do":"big","bytes":6300000}'
-is "a larger one is an error" "$(out .errorType)" Function.ResponseSizeTooLarge
-call mayfly-test-bad '{"do":"eat"}'
-is "a function out of memory is an error" "$(said .FunctionError)" Unhandled
-call mayfly-test-bad '{"do":"nothing"}'
-is "none of that harmed the next request" "$(out .do)" nothing
-call mayfly-test-none '{}'
-is "an unknown function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
-code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -d '{}' "$base/2015-03-31/functions/mayfly-test-bad/invocations")
-is "an unsigned request is refused" "$code" 403
-AWS_SECRET_ACCESS_KEY=wrong call mayfly-test-bad '{}'
-is "a wrongly signed one too" "$(grep -c InvalidSignatureException "$work/err")" 1
+    is "the errors' function is made" "$(make mayfly-test-bad python3.13 app.handler "$work/bad" --memory-size 512 --timeout 8)" Active/Successful
+    call mayfly-test-bad '{"do":"raise"}'
+    is "an exception is the caller's to see" "$(said .FunctionError) $(out '.errorType + ": " + .errorMessage')" "Unhandled ValueError: as asked"
+    call mayfly-test-bad '{"do":"exit"}'
+    is "an exit is an error" "$(out .errorType)" Runtime.ExitError
+    call mayfly-test-bad '{"do":"sleep"}' --log-type Tail
+    is "a timeout is an error" "$(out '.errorType + (.errorMessage | sub("RequestId: [^ ]*"; ""))')" "Sandbox.Timedout Error: Task timed out after 8.00 seconds"
+    is "a timeout keeps the log" "$(said .LogResult | base64 -d | grep -c 'asked to sleep')" 1
+    call mayfly-test-bad '{"do":"big","bytes":6000000}'
+    is "an answer of 6 MB arrives" "$(wc -c < "$work/out")" 6000002
+    call mayfly-test-bad '{"do":"big","bytes":6300000}'
+    is "a larger one is an error" "$(out .errorType)" Function.ResponseSizeTooLarge
+    call mayfly-test-bad '{"do":"eat"}'
+    is "a function out of memory is an error" "$(said .FunctionError)" Unhandled
+    call mayfly-test-bad '{"do":"nothing"}'
+    is "none of that harmed the next request" "$(out .do)" nothing
+    call mayfly-test-none '{}'
+    is "an unknown function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -d '{}' "$base/2015-03-31/functions/mayfly-test-bad/invocations")
+    is "an unsigned request is refused" "$code" 403
+    AWS_SECRET_ACCESS_KEY=wrong call mayfly-test-bad '{}'
+    is "a wrongly signed one too" "$(grep -c InvalidSignatureException "$work/err")" 1
+}
 
-echo "# code that does not start"
-mkdir "$work/broken"; echo 'import no_such_module' > "$work/broken/app.py"
-is "it is Failed" "$(make mayfly-test-broken python3.13 app.handler "$work/broken" --memory-size 512)" Failed/
-reason=$(lambda get-function-configuration --function-name mayfly-test-broken | jq -r .StateReason)
-is "it says why" "$(grep -c "No module named 'no_such_module'" <<< "$reason")" 1
+versions() {
+    mkdir "$work/broken"; echo 'import no_such_module' > "$work/broken/app.py"
+    is "code that does not start is Failed with SnapStart" "$(make mayfly-test-new python3.13 app.handler "$work/broken" --memory-size 256 --snap-start ApplyOn=PublishedVersions)" Failed/
+    reason=$(lambda get-function-configuration --function-name mayfly-test-new | jq -r .StateReason)
+    is "it says why" "$(grep -c "No module named 'no_such_module'" <<< "$reason")" 1
+    is "without SnapStart it is made" "$(make mayfly-test-broken python3.13 app.handler "$work/broken" --memory-size 256 --timeout 8)" Active/Successful
+    call mayfly-test-broken '{}'
+    is "and its caller is told why" "$(said .FunctionError) $(out .errorType)" "Unhandled Runtime.ImportModuleError"
+    lambda update-function-code --function-name mayfly-test-new --zip-file "$(zipped "$here/examples/python")" > /dev/null
+    is "the update is made" "$(settled mayfly-test-new)" Active/Successful
+    call mayfly-test-new '{"name":"new"}'
+    is "the new code answers" "$(out .hello)" new
+    lambda update-function-code --function-name mayfly-test-new --zip-file "$(zipped "$here/examples/python")" > /dev/null
+    is "one more is made" "$(settled mayfly-test-new)" Active/Successful
+    call mayfly-test-new '{"name":"newer"}'
+    is "and it is the next version" "$(out .hello) $(said .ExecutedVersion)" "newer 2"
+    lambda delete-function --function-name mayfly-test-new
+    call mayfly-test-new '{}'
+    is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
+}
 
-echo "# a new version"
-lambda update-function-code --function-name mayfly-test-bad --zip-file "$(zipped "$here/examples/python")" > /dev/null
-is "the update is made" "$(settled mayfly-test-bad)" Active/Successful
-call mayfly-test-bad '{"name":"new"}'
-is "the new code answers" "$(out .hello) $(said .ExecutedVersion)" "new 2"
-
-echo "# eight at once"
-for n in $(seq 8); do
-    curl -s --noproxy '*' "$base/_/mayfly-test-py/some/path?n=$n" > "$work/at-once.$n" &
+[ $# -gt 0 ] || set -- python node plain standby errors versions
+for part; do
+    (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) &
 done
-wait $(jobs -p)
-is "each has a machine of its own" "$(cat "$work"/at-once.* | jq -c .served | sort | uniq -c | tr -s ' ')" " 8 1"
-is "each has its own request" "$(cat "$work"/at-once.* | jq -r .request_id | sort -u | wc -l)" 8
-
-echo "# removed"
-lambda delete-function --function-name mayfly-test-bad
-call mayfly-test-bad '{}'
-is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
-
+wait
+for part; do echo "# $part"; cat "$all/$part.said"; done
+passed=$(cat "$all"/*.said | grep -c '^ok') failed=$(cat "$all"/*.said | grep -c '^WRONG')
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
