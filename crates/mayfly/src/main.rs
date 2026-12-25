@@ -4,6 +4,7 @@
 mod functions;
 mod pool;
 mod registry;
+mod replay;
 mod server;
 mod sigv4;
 mod urls;
@@ -37,6 +38,8 @@ enum Does {
         #[arg(long)]
         listen: SocketAddr,
     },
+    #[command(flatten)]
+    Replay(replay::Does),
 }
 
 #[derive(Args)]
@@ -49,6 +52,9 @@ struct Serve {
     /// The most requests that have a machine at once. One more is answered with TooManyRequestsException.
     #[arg(long, default_value_t = 32)]
     most: usize,
+    /// The most machines that are started at once. The requests beyond these wait for their turn.
+    #[arg(long, default_value_t = 4)]
+    starting: usize,
     /// Also answer plain HTTP at /_/NAME/…, as Lambda's function URLs do. Nobody has to sign for these.
     #[arg(long)]
     urls: bool,
@@ -71,6 +77,12 @@ async fn main() -> ExitCode {
     let done = match Mayfly::parse().does {
         Does::Serve(asks) => serve(asks).await,
         Does::Registry { runtime, listen } => registry::serve(&runtime, listen).await,
+        Does::Replay(does) => match does.done().await {
+            Ok(true) => Ok(()),
+            // It said why.
+            Ok(false) => return ExitCode::FAILURE,
+            Err(error) => Err(error),
+        },
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -94,7 +106,7 @@ async fn serve(asks: Serve) -> Done {
     if swept > 0 {
         println!("mayfly: removed {swept} machines an earlier daemon left");
     }
-    let pool = pool::Pool::new(functions, asks.most);
+    let pool = pool::Pool::new(functions, asks.most, asks.starting.max(1));
     pool.refresh().await?;
     tokio::spawn(pool.clone().follow());
     let settings = server::Settings { keys, network, urls: asks.urls };
@@ -109,6 +121,6 @@ async fn serve(asks: Serve) -> Done {
         }
     };
     axum::serve(listener, server::router(daemon)).with_graceful_shutdown(ends).await?;
-    pool.close(asks.most).await;
+    pool.close(asks.most, asks.starting.max(1)).await;
     Ok(())
 }

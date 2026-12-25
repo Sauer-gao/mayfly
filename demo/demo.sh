@@ -21,7 +21,7 @@ create() { aws lambda create-function --role $role --timeout 30 "$@" | jq -c '{F
 timed="curl -s -o /dev/null -w '%{time_total} s in %header{x-mayfly-machine}\n' \$URL"
 page() { clear; says "$1"; }
 clean() {
-    for name in hello node table table-snap; do aws lambda delete-function --function-name "$name" 2> /dev/null; done
+    for name in hello node table table-snap; do aws lambda delete-function --function-name "$name" > /dev/null 2>&1; done
 }
 
 prepare() {
@@ -35,7 +35,7 @@ prepare() {
 
 show() {
     code node; code python
-    aws lambda delete-function --function-name hello 2> /dev/null
+    aws lambda delete-function --function-name hello > /dev/null 2>&1
     export ROLE=$role URL=$base/_
     page "mayfly: a Lambda-compatible endpoint on virtax. Every request gets a machine of its own."
     says "Recorded on a laptop, three levels of virtualization deep: the times are not virtax's best."

@@ -7,17 +7,19 @@
 #   heavy    a function that is slow to start, with SnapStart and without, one request at a time
 #   standby  functions with a fork waiting, one request at a time
 #   burst    1, 2, 4 and 8 requests at once, to a function with no fork waiting
+#   load     requests at a steady rate, whether or not the ones before are answered: with no fork waiting, and with as
+#            many as mayfly finds worth it
 #   faults   what KVM had to do for one request, counted. Only on the worker itself, with sudo, and only when asked for
 # Needs what tests/acceptance.sh needs, and a daemon with --urls.
-# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5
+# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 3 4" SECONDS_EACH=20
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd) base=${AWS_ENDPOINT_URL_LAMBDA:?}
-rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5}
+rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5} rates=${RATES:-1 2 3 4} each=${SECONDS_EACH:-20}
 export AWS_PAGER="" MAYFLY=$base
 snap="--snap-start ApplyOn=PublishedVersions"
 work=$(mktemp -d)
-drop() { local name; for name; do aws lambda delete-function --function-name "bench-$name" 2> /dev/null || true; done; }
-trap 'drop python python-snap node rust table table-snap python-ready node-ready; rm -rf "$work"' EXIT
+drop() { local name; for name; do aws lambda delete-function --function-name "bench-$name" > /dev/null 2>&1 || true; done; }
+trap 'drop python python-snap node rust table table-snap python-ready node-ready python-many; rm -rf "$work"' EXIT
 
 make() { # NAME RUNTIME HANDLER EXAMPLE MEMORY MORE…: a function bench-NAME, waited for
     local name=bench-$1 runtime=$2 handler=$3 example=$4 memory=$5 state; shift 5
@@ -103,6 +105,33 @@ burst() {
     echo "  failed: $(cat "$work"/burst.* | awk '$1 != 1' | wc -l)"
 }
 
+at_rate() { # NAME RATE FILE: sends the requests when they are due, and waits for all
+    local began=${EPOCHREALTIME/./} left n
+    for n in $(seq $(($2 * each))); do
+        left=$((began + n * 1000000 / $2 - ${EPOCHREALTIME/./}))
+        [ $left -le 0 ] || sleep "$(printf '%d.%06d' $((left / 1000000)) $((left % 1000000)))"
+        curl -s --noproxy '*' -o /dev/null -w '%{http_code} %{time_total}\n' "$base/_/$1/" > "$work/one.$n" &
+    done
+    wait
+    cat "$work"/one.* | awk '{ print ($1 == 200), $2 * 1000 }' > "$3"
+    rm "$work"/one.*
+}
+# shellcheck disable=SC2086
+load() {
+    local kind rate
+    make python $python; make python-many $python --tags mayfly:standby=1-8
+    title "load: requests at a steady rate, $each s of each"
+    for kind in python python-many; do
+        for rate in $rates; do
+            at_rate "bench-$kind" "$rate" "$work/load"
+            grep '^1' "$work/load" > "$work/load.good" || true
+            row "${kind/python-many/standby 1-8} $rate/s" "$work/load.good" 2
+            ! grep -q '^0' "$work/load" || echo "    refused or failed: $(grep -c '^0' "$work/load")"
+            sleep 5
+        done
+    done
+}
+
 # shellcheck disable=SC2086
 faults() {
     make rust provided.al2023 bootstrap bare 256 $snap; make python $python; make python-snap $python $snap; make node $node
@@ -111,5 +140,5 @@ faults() {
     sudo env MAYFLY="$base" "$here/bench/faults.sh" 5 bench-rust bench-python bench-python-snap bench-node bench-table bench-table-snap
 }
 
-[ $# -gt 0 ] || set -- cold turns heavy standby burst
+[ $# -gt 0 ] || set -- cold turns heavy standby burst load
 for part; do "$part"; done

@@ -2,6 +2,8 @@
 # Checks a running mayfly with the AWS CLI, unchanged, as its client. It makes functions named mayfly-test-* and
 # removes them. Needs aws, jq, zip and curl, and in the environment what the AWS CLI reads:
 #   AWS_ENDPOINT_URL_LAMBDA AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
+# The part replay also runs mayfly and vx, which read VIRTAX_API and VIRTAX_API_KEY. MAYFLY and VX say how to run them,
+# when that is not by their names.
 # The parts share nothing and run at once, each with its functions. usage: tests/acceptance.sh [PART…]
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,7 +43,7 @@ said() { if [ -s "$work/said" ]; then jq -r "$1" "$work/said"; else tail -1 "$wo
 # shellcheck disable=SC2317
 gone() {
     for name in $(lambda list-functions | jq -r '.Functions[].FunctionName | select(startswith("mayfly-test-"))'); do
-        lambda delete-function --function-name "$name"
+        lambda delete-function --function-name "$name" > /dev/null
     done
     rm -rf "$all"
 }
@@ -130,7 +132,7 @@ steady() {
         seen "mayfly-test-steady-$n" 30 > "$work/seen.$n" &
         sleep 0.4
     done
-    lambda delete-function --function-name mayfly-test-steady-1 2> "$work/err"
+    lambda delete-function --function-name mayfly-test-steady-1 > /dev/null 2> "$work/err"
     is "one that is being made is not removed" "$(grep -c ResourceConflictException "$work/err")" 1
     wait $(jobs -p)
     is "a function is there from its creation on" "$(xargs -n1 < <(cat "$work"/seen.*) | sort -u | xargs)" 200
@@ -176,7 +178,7 @@ PY
 
 versions() {
     mkdir "$work/broken"; echo 'import no_such_module' > "$work/broken/app.py"
-    is "code that does not start is Failed with SnapStart" "$(make mayfly-test-new python3.13 app.handler "$work/broken" --memory-size 256 --snap-start ApplyOn=PublishedVersions)" Failed/
+    is "code that does not start is Failed with SnapStart" "$(make mayfly-test-new python3.13 app.handler "$work/broken" --memory-size 256 --timeout 8 --snap-start ApplyOn=PublishedVersions)" Failed/
     reason=$(lambda get-function-configuration --function-name mayfly-test-new | jq -r .StateReason)
     is "it says why" "$(grep -c "No module named 'no_such_module'" <<< "$reason")" 1
     is "without SnapStart it is made" "$(make mayfly-test-broken python3.13 app.handler "$work/broken" --memory-size 256 --timeout 8)" Active/Successful
@@ -190,12 +192,69 @@ versions() {
     is "one more is made" "$(settled mayfly-test-new)" Active/Successful
     call mayfly-test-new '{"name":"newer"}'
     is "and it is the next version" "$(out .hello) $(said .ExecutedVersion)" "newer 2"
-    lambda delete-function --function-name mayfly-test-new
+    lambda delete-function --function-name mayfly-test-new > /dev/null
     call mayfly-test-new '{}'
     is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
 }
 
-[ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions
+replay() {
+    # shellcheck disable=SC2086
+    mayfly() { ${MAYFLY:-mayfly} "$@"; }
+    kept() { # TEXT: the id of the kept request whose line has it, once there is one
+        for _ in $(seq 60); do
+            id=$(mayfly failures mayfly-test-replay | grep -m1 -- "$1" | cut -d' ' -f1)
+            [ -z "$id" ] || break
+            sleep 0.5
+        done
+        echo "${id:-none}"
+    }
+    mkdir "$work/fails"
+    cat > "$work/fails/app.py" << 'PY'
+import random, time
+def handler(event, context):
+    open("/tmp/left-by", "w").write(event["order"])
+    if event["order"] == "early" and time.time() < event["from"]: raise ValueError("too early")
+    if event["order"] == "chance": raise ValueError(random.random())
+    return {"total": event["price"] * event["count"]}
+PY
+    is "the function that fails is made" "$(make mayfly-test-replay python3.13 app.handler "$work/fails" --memory-size 256 --timeout 8)" Active/Successful
+    from=$(($(date +%s) + 30))
+    call mayfly-test-replay "{\"order\":\"early\",\"from\":$from,\"price\":2,\"count\":3}"
+    early=$(kept "too early")
+    call mayfly-test-replay '{"order":"no-count","price":2}'
+    is "a request fails" "$(out '.errorType + ": " + .errorMessage')" "KeyError: 'count'"
+    code=$(kept KeyError)
+    call mayfly-test-replay '{"order":"chance"}'
+    chance=$(kept "ValueError: 0")
+    call mayfly-test-replay '{"order":"one-more"}'
+    is "it is kept, with its event" "$(mayfly event "$code")" '{"order":"no-count","price":2}'
+    again=$(mayfly replay "$code" --times 3); ended=$?
+    is "it fails the same way again, each time" "$ended $(grep -c '  the same  Unhandled  KeyError' <<< "$again") $(grep -o 'the same 3 of 3' <<< "$again")" "0 4 the same 3 of 3"
+    is "each time in a machine of its own" "$(grep -o 'mch_[a-z0-9]*' <<< "$again" | sort -u | wc -l)" 4
+    is "it is the code" "$(grep -c 'look at the code and the event' <<< "$again")" 1
+    again=$(mayfly replay "$chance" --times 3); ended=$?
+    is "one that failed by chance is told apart" "$ended $(grep -c 'did not come again' <<< "$again")" "1 1"
+    while [ "$(date +%s)" -le "$from" ]; do sleep 1; done
+    again=$(mayfly replay "$early" --times 2); ended=$?
+    is "one that failed at its time does so later" "$ended $(grep -o 'the same 2 of 2' <<< "$again")" "0 the same 2 of 2"
+    is "and it is the time" "$(grep -c 'it is the time it fails on' <<< "$again")" 1
+    is "no more than three are kept" "$(mayfly failures mayfly-test-replay | grep -c mayfly-test-replay)" 3
+    machine=$(mayfly open "$code" | grep -m1 -o 'mch_[a-z0-9]*')
+    # shellcheck disable=SC2086
+    is "its machine can be looked at" "$(${VX:-vx} machine exec "$machine" -- cat /tmp/left-by)" no-count
+    is "and is gone when closed" "$(mayfly close)" "1 machines removed"
+    sed -i 's/event\["count"\]/event.get("count", 1)/' "$work/fails/app.py"
+    lambda update-function-code --function-name mayfly-test-replay --zip-file "$(zipped "$work/fails")" > /dev/null
+    settled mayfly-test-replay > /dev/null
+    again=$(mayfly replay "$code" --newest --times 2); ended=$?
+    is "the new version is mended" "$ended $(grep -c '  answered  {"total": 2}' <<< "$again")" "0 2"
+    again=$(mayfly replay "$code" --times 1)
+    is "the old one still fails" "$(grep -o 'the same 1 of 1' <<< "$again")" "the same 1 of 1"
+    lambda delete-function --function-name mayfly-test-replay > /dev/null
+    is "nothing is kept of a removed function" "$(mayfly failures mayfly-test-replay)" "no failed request is kept"
+}
+
+[ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions replay
 for part; do
     (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) &
 done

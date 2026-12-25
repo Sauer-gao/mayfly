@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mayfly_wire::v1::{
     BeginAnswer, BeginRequest, Failure, InvokeAnswer, InvokeEnd, InvokeRequest, InvokeStart,
-    ReadyAnswer, ReadyRequest, invoke_answer, invoke_request,
+    ReadyAnswer, ReadyRequest, RecallAnswer, RecallRequest, Recalled, invoke_answer,
+    invoke_request, recall_answer,
 };
-use mayfly_wire::{BEGIN, CHUNK, INVOKE, PROGRAM, READY, SERVICE};
+use mayfly_wire::{BEGIN, CHUNK, INVOKE, PROGRAM, READY, RECALL, SERVICE};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,6 +26,12 @@ const ROLE: &str = "mayfly";
 const FUNCTION: &str = "function";
 const BUILD: &str = "build";
 const FORK: &str = "fork";
+/// A point of a machine whose request failed, and a machine made from one for somebody to look at.
+const FAILURE: &str = "failure";
+const OPEN: &str = "open";
+
+/// How many failed requests are kept of a function that does not say.
+pub const KEEPS: usize = 3;
 
 /// The longest a function may take to start before its point is taken, as Lambda has it for SnapStart.
 const MOST_INIT: Duration = Duration::from_secs(130);
@@ -92,8 +99,11 @@ pub struct Spec {
     pub memory_mib: u64,
     pub cpus: u32,
     pub timeout: Duration,
-    /// How many forks wait for a request that has not come yet.
+    /// How many forks always wait for a request that has not come yet, and how many may when many come.
     pub standby: usize,
+    pub standby_most: usize,
+    /// How many of its failed requests are kept.
+    pub keeps: usize,
     pub network: Option<NetworkId>,
     pub starts: Starts,
     /// What AWS's API calls it, given back as it came.
@@ -114,6 +124,10 @@ pub struct Kept {
     pub memory_mib: u64,
     pub timeout_ms: u64,
     pub standby: usize,
+    #[serde(default)]
+    pub standby_most: usize,
+    #[serde(default)]
+    pub keeps: usize,
     pub starts: Starts,
     pub runtime: String,
     pub handler: String,
@@ -185,6 +199,8 @@ impl Function {
             cpus: 0,
             timeout: Duration::from_millis(self.timeout_ms),
             standby: self.standby,
+            standby_most: self.standby_most,
+            keeps: self.keeps,
             network: self.network.clone(),
             starts: self.starts,
             runtime: self.runtime.clone(),
@@ -216,6 +232,79 @@ impl Function {
     }
 }
 
+/// A request that failed, kept: a point of its machine, taken right after. The machine still had the event and what came
+/// of it, its files, and the function's process unless that had ended. So nothing is written down of a request that goes
+/// well, and nothing but this point of one that does not.
+#[derive(Clone, Debug)]
+pub struct Failed {
+    pub request: String,
+    pub function: String,
+    pub version: u64,
+    pub kind: String,
+    pub message: String,
+    pub made: Option<SystemTime>,
+    point: PointId,
+    boot: DiskId,
+    network: Option<NetworkId>,
+}
+
+impl Failed {
+    fn labels(
+        request: &str,
+        function: &Function,
+        failure: &Failure,
+    ) -> [(&'static str, String); 6] {
+        [
+            (ROLE, FAILURE.to_owned()),
+            ("mayfly-name", function.name.clone()),
+            ("mayfly-version", function.version.to_string()),
+            ("mayfly-request", request.to_owned()),
+            ("mayfly-kind", line(&failure.kind)),
+            ("mayfly-message", line(&message(failure))),
+        ]
+    }
+
+    fn of(point: virtax::Point) -> Option<Self> {
+        let label = |name: &str| point.labels.get(name).cloned();
+        Some(Self {
+            request: label("mayfly-request")?,
+            function: label("mayfly-name")?,
+            version: label("mayfly-version")?.parse().ok()?,
+            kind: label("mayfly-kind").unwrap_or_default(),
+            message: label("mayfly-message").unwrap_or_default(),
+            made: point.made,
+            boot: point.disk("boot")?.clone(),
+            network: point.shape.nets().next().map(|net| net.network.clone()),
+            point: point.id,
+        })
+    }
+}
+
+/// What a failure says, in the words of the function: `ValueError: as asked`. Lambda's own begin with the request's id,
+/// which is left out.
+pub fn message(failure: &Failure) -> String {
+    let body: serde_json::Value = serde_json::from_slice(&failure.body).unwrap_or_default();
+    let text = |name: &str| body[name].as_str().unwrap_or_default().to_owned();
+    let said = text("errorMessage");
+    let said = match said.strip_prefix("RequestId: ").and_then(|rest| rest.split_once(' ')) {
+        Some((_, rest)) => rest.to_owned(),
+        None => said,
+    };
+    match (text("errorType"), said) {
+        (kind, message) if kind.is_empty() && message.is_empty() => {
+            String::from_utf8_lossy(&failure.body).into_owned()
+        }
+        (kind, message) if kind.is_empty() || kind == failure.kind => message,
+        (kind, message) => format!("{kind}: {message}"),
+    }
+}
+
+/// A text as a label can have it: one line, and not too long.
+fn line(text: &str) -> String {
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    text.chars().map(plain).take(LONGEST).collect()
+}
+
 pub fn arn(name: &str) -> String {
     format!("arn:aws:lambda:local:000000000000:function:{name}")
 }
@@ -229,6 +318,13 @@ pub struct Fork {
     pub start: Duration,
     /// What the function's program took to start, when it starts in its fork.
     pub init: Duration,
+}
+
+impl Fork {
+    /// All that making it took.
+    pub fn took(&self) -> Duration {
+        self.disk + self.start + self.init
+    }
 }
 
 /// What came of one request.
@@ -380,7 +476,7 @@ impl Functions {
     ) -> Result<virtax::Point, Problem> {
         let began = Instant::now();
         let hold = spec.starts == Starts::InFork;
-        self.begin(machine, &spec.zip, hold).await?;
+        self.begin(machine, &spec.zip, hold, 0).await?;
         made.code_ms = since(began);
         let init = if hold { Duration::ZERO } else { self.ready(machine).await? };
         made.init_ms = init.as_millis() as u64;
@@ -395,6 +491,8 @@ impl Functions {
             memory_mib: spec.memory_mib,
             timeout_ms: spec.timeout.as_millis() as u64,
             standby: spec.standby,
+            standby_most: spec.standby_most,
+            keeps: spec.keeps,
             starts: spec.starts,
             runtime: spec.runtime.clone(),
             handler: spec.handler.clone(),
@@ -415,12 +513,19 @@ impl Functions {
         }
     }
 
-    async fn begin(&self, machine: &MachineId, zip: &[u8], hold: bool) -> Result<(), Problem> {
+    async fn begin(
+        &self,
+        machine: &MachineId,
+        zip: &[u8],
+        hold: bool,
+        clock_micros: u64,
+    ) -> Result<(), Problem> {
         let mut code: Vec<_> = zip.chunks(CHUNK).map(|part| part.to_vec()).collect();
         if code.is_empty() {
             code.push(Vec::new());
         }
-        let code = code.into_iter().map(|zip| BeginRequest { zip, hold }.encode_to_vec());
+        let part = |zip| BeginRequest { zip, hold, clock_micros }.encode_to_vec();
+        let code = code.into_iter().map(part);
         let _: BeginAnswer = self.one(machine, BEGIN, code.collect()).await?;
         Ok(())
     }
@@ -441,34 +546,18 @@ impl Functions {
 
     /// A machine that carries on from the function's point.
     pub async fn fork(&self, function: &Function) -> Result<Fork, Problem> {
-        let began = Instant::now();
-        let name = format!("mayfly-{}-{}-fork", function.name, function.version);
-        let copy = self.client.disk(&function.boot).copy().name(&name).label(ROLE, FORK);
-        let boot = in_time("copying the function's disk", copy.wait()).await?;
-        let disk = began.elapsed();
-        let mut create = self
-            .client
-            .machines()
-            .create_from_point(&function.point, &boot.id)
-            .name(&name)
-            .label(ROLE, FORK)
-            .label("mayfly-name", &function.name);
-        if let Some(network) = &function.network {
-            create = create.net(Net::new("eth0", network));
-        }
-        let machine = match in_time("starting a fork", create.wait()).await.and_then(arrived) {
-            Ok(machine) => machine,
-            Err(problem) => {
-                let _ = self.client.disk(&boot.id).remove().await;
-                return Err(problem);
-            }
-        };
-        let start = began.elapsed() - disk;
-        let mut fork = Fork { machine: machine.id, disk, start, init: Duration::ZERO };
+        self.fork_at(function, 0).await
+    }
+
+    /// The same with the machine's clock set, before the function's program starts there. 0 leaves it alone.
+    pub async fn fork_at(&self, function: &Function, clock_micros: u64) -> Result<Fork, Problem> {
+        let Function { point, boot, network, .. } = function;
+        let named = (function.name.as_str(), function.version, FORK);
+        let mut fork = self.carry_on(point, boot, network.as_ref(), named).await?;
         if function.starts == Starts::InFork {
             let began = Instant::now();
             let begun = async {
-                self.begin(&fork.machine, &[], false).await?;
+                self.begin(&fork.machine, &[], false, clock_micros).await?;
                 self.ready(&fork.machine).await
             };
             match begun.await {
@@ -481,6 +570,40 @@ impl Functions {
             }
         }
         Ok(fork)
+    }
+
+    /// A machine from a point and a copy of the disk it was taken with, for a function's version and in a role.
+    async fn carry_on(
+        &self,
+        point: &PointId,
+        boot: &DiskId,
+        network: Option<&NetworkId>,
+        (function, version, role): (&str, u64, &str),
+    ) -> Result<Fork, Problem> {
+        let began = Instant::now();
+        let name = format!("mayfly-{function}-{version}-{role}");
+        let copy = self.client.disk(boot).copy().name(&name).label(ROLE, role);
+        let boot = in_time("copying the function's disk", copy.wait()).await?;
+        let disk = began.elapsed();
+        let mut create = self
+            .client
+            .machines()
+            .create_from_point(point, &boot.id)
+            .name(&name)
+            .label(ROLE, role)
+            .label("mayfly-name", function);
+        if let Some(network) = network {
+            create = create.net(Net::new("eth0", network));
+        }
+        let machine = match in_time("starting a fork", create.wait()).await.and_then(arrived) {
+            Ok(machine) => machine,
+            Err(problem) => {
+                let _ = self.client.disk(&boot.id).remove().await;
+                return Err(problem);
+            }
+        };
+        let start = began.elapsed() - disk;
+        Ok(Fork { machine: machine.id, disk, start, init: Duration::ZERO })
     }
 
     /// Gives a fork its one request.
@@ -517,6 +640,127 @@ impl Functions {
         }
     }
 
+    /// Every failed request that is kept, or those of one function, the oldest first.
+    pub async fn failures(&self, function: Option<&str>) -> Result<Vec<Failed>, Problem> {
+        let mut points = self.client.points().list().label(ROLE, FAILURE);
+        if let Some(name) = function {
+            points = points.label("mayfly-name", name);
+        }
+        let points = points.await?.into_iter();
+        let ready = points.filter(|point| matches!(point.state, PointState::Ready));
+        let mut all: Vec<_> = ready.filter_map(Failed::of).collect();
+        all.sort_by_key(|failed| failed.made);
+        Ok(all)
+    }
+
+    /// Keeps a request that failed, while its machine is still there. A function keeps the first few of its version and
+    /// no more, so one that always fails costs no more than that. `None` when it has them. Those of older versions make
+    /// room.
+    pub async fn keep(
+        &self,
+        fork: &Fork,
+        function: &Function,
+        request: &str,
+        failure: &Failure,
+    ) -> Result<Option<Failed>, Problem> {
+        let name = function.name.as_str();
+        let (these, older): (Vec<_>, Vec<_>) = self
+            .failures(Some(name))
+            .await?
+            .into_iter()
+            .partition(|failed| failed.version == function.version);
+        if these.len() >= function.keeps {
+            return Ok(None);
+        }
+        let mut capture = self.client.machine(&fork.machine).capture();
+        capture = capture.name(format!("mayfly-{name}-{}-failure", function.version));
+        for (key, value) in Failed::labels(request, function, failure) {
+            capture = capture.label(key, value);
+        }
+        let point = in_time("taking a point of the failure", capture.wait()).await?;
+        if !matches!(point.state, PointState::Ready) {
+            return Err(other(format!("the point {} was not kept: {:?}", point.id, point.state)));
+        }
+        let failed = Failed::of(point).ok_or_else(|| other("the failure's point has no labels"))?;
+        // The function may have been removed meanwhile, or its version when a newer one was made.
+        if !self.versions(name).await?.iter().any(|(version, _)| *version == function.version) {
+            self.client.point(&failed.point).remove().await?;
+            return Ok(None);
+        }
+        let over = (these.len() + older.len() + 1).saturating_sub(function.keeps);
+        for old in older.iter().take(over) {
+            self.forget(old).await?;
+        }
+        Ok(Some(failed))
+    }
+
+    /// Removes a failed request, and with the last one of an older version that version too.
+    pub async fn forget(&self, failed: &Failed) -> Result<(), Problem> {
+        self.client.point(&failed.point).remove().await?;
+        let newest = self.versions(&failed.function).await?.iter().map(|v| v.0).max();
+        match newest {
+            Some(newest) => self.forget_all_but(&failed.function, newest).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The version of the function that a request failed in, or its newest.
+    pub async fn function_of(&self, failed: &Failed, newest: bool) -> Result<Function, Problem> {
+        let points = self.client.points().list().label(ROLE, FUNCTION);
+        let points = points.label("mayfly-name", &failed.function).await?.into_iter();
+        let ready = points.filter(|point| matches!(point.state, PointState::Ready));
+        let mut versions: Vec<_> = ready.filter_map(Function::of).collect();
+        versions.sort_by_key(|function| function.version);
+        let found = match newest {
+            true => versions.pop(),
+            false => versions.into_iter().find(|function| function.version == failed.version),
+        };
+        let Failed { function, version, .. } = failed;
+        found.ok_or_else(|| other(format!("version {version} of {function} is gone")))
+    }
+
+    /// A machine as a failed request left it.
+    async fn after(&self, failed: &Failed, role: &str) -> Result<Fork, Problem> {
+        let named = (failed.function.as_str(), failed.version, role);
+        self.carry_on(&failed.point, &failed.boot, failed.network.as_ref(), named).await
+    }
+
+    /// The same for somebody to look at. It stays until it is closed.
+    pub async fn open(&self, failed: &Failed) -> Result<MachineId, Problem> {
+        Ok(self.after(failed, OPEN).await?.machine)
+    }
+
+    /// Removes the machines that were opened.
+    pub async fn close(&self) -> Result<usize, Problem> {
+        self.clear(OPEN).await
+    }
+
+    /// The event of a failed request and what came of it, from the memory of its machine.
+    pub async fn recall(&self, failed: &Failed) -> Result<(Recalled, Vec<u8>), Problem> {
+        let fork = self.after(failed, FORK).await?;
+        let recalled = self.recall_in(&fork.machine).await;
+        self.discard(&fork.machine).await?;
+        recalled
+    }
+
+    async fn recall_in(&self, machine: &MachineId) -> Result<(Recalled, Vec<u8>), Problem> {
+        let machine = self.client.machine(machine);
+        let said = tokio_stream::iter([RecallRequest {}.encode_to_vec()]);
+        let mut answers = machine.call(SERVICE, RECALL, said).await?;
+        let (mut recalled, mut payload) = (None, Vec::new());
+        while let Some(answer) = answers.next().await {
+            let answer = RecallAnswer::decode(&*answer?)
+                .map_err(|error| other(format!("the machine's answer: {error}")))?;
+            match answer.is {
+                Some(recall_answer::Is::Recalled(it)) => recalled = Some(it),
+                Some(recall_answer::Is::Payload(part)) => payload.extend(part),
+                None => {}
+            }
+        }
+        let recalled = recalled.ok_or_else(|| other("the machine does not recall its event"))?;
+        Ok((recalled, payload))
+    }
+
     /// Stops a machine at once and removes it with its disk.
     pub async fn discard(&self, machine: &MachineId) -> Result<(), Problem> {
         let machine = self.client.machine(machine);
@@ -527,20 +771,25 @@ impl Functions {
 
     /// Removes the machines and disks a daemon left behind when it was stopped at its work.
     pub async fn sweep(&self) -> Result<usize, Problem> {
-        let mut swept = 0;
-        for role in [FORK, BUILD] {
-            for machine in self.client.machines().list().label(ROLE, role).await? {
-                self.discard(&machine.id).await?;
-                swept += 1;
-            }
-            for disk in self.client.disks().list().label(ROLE, role).unused().await? {
-                self.client.disk(&disk.id).remove().await?;
-            }
-        }
-        Ok(swept)
+        Ok(self.clear(FORK).await? + self.clear(BUILD).await?)
     }
 
+    async fn clear(&self, role: &str) -> Result<usize, Problem> {
+        let machines = self.client.machines().list().label(ROLE, role).await?;
+        for machine in &machines {
+            self.discard(&machine.id).await?;
+        }
+        for disk in self.client.disks().list().label(ROLE, role).unused().await? {
+            self.client.disk(&disk.id).remove().await?;
+        }
+        Ok(machines.len())
+    }
+
+    /// Removes a function, and with it the requests that failed in it.
     pub async fn remove(&self, name: &str) -> Result<(), Problem> {
+        for failed in self.failures(Some(name)).await? {
+            self.client.point(&failed.point).remove().await?;
+        }
         self.forget_all_but(name, u64::MAX).await
     }
 
@@ -550,9 +799,13 @@ impl Functions {
         Ok(points.await?.into_iter().map(|p| (version(&p).unwrap_or(0), p.id)).collect())
     }
 
+    /// Removes every version of a function but one, and but those that a kept request started from: without its point it
+    /// could not be run again.
     async fn forget_all_but(&self, name: &str, version: u64) -> Result<(), Problem> {
+        let failures = self.failures(Some(name)).await?;
+        let needed = |version| failures.iter().any(|failed| failed.version == version);
         for (other, point) in self.versions(name).await? {
-            if other != version {
+            if other != version && !needed(other) {
                 self.client.point(&point).remove().await?;
             }
         }
@@ -614,6 +867,8 @@ mod tests {
             memory_mib: 128,
             timeout_ms: 3000,
             standby: 1,
+            standby_most: 4,
+            keeps: 3,
             starts: Starts::BeforePoint,
             runtime: "python3.13".into(),
             handler: "app.händler".into(),
@@ -629,6 +884,21 @@ mod tests {
             let env = BTreeMap::new();
             Self { kept: kept(1), point, boot, network: None, made: None, env }
         }
+    }
+
+    #[test]
+    fn what_a_failure_says() {
+        let failure = |kind: &str, body: &str| Failure { kind: kind.into(), body: body.into() };
+        let raised = failure("Unhandled", r#"{"errorType":"KeyError","errorMessage":"'a'\nb"}"#);
+        assert_eq!(message(&raised), "KeyError: 'a'\nb");
+        assert_eq!(line(&message(&raised)), "KeyError: 'a' b");
+        let late =
+            r#"{"errorType":"Sandbox.Timedout","errorMessage":"RequestId: 1-2 Task timed out"}"#;
+        assert_eq!(message(&failure("Sandbox.Timedout", late)), "Task timed out");
+        assert_eq!(message(&failure("X", "plain")), "plain");
+        assert_eq!(line(&"é".repeat(300)).chars().count(), LONGEST);
+        let labels = Failed::labels("the-id", &Function::sample(), &raised);
+        assert!(labels.iter().all(|(_, value)| !value.is_empty() && !value.contains('\n')));
     }
 
     #[test]

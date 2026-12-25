@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
@@ -31,10 +31,13 @@ jobs:
       matrix:
         include:
           - { does: acceptance, runs: tests/acceptance.sh }
-          - { does: bench, runs: bench/all.sh cold turns heavy standby burst faults }
+          # Each on a runner of its own, so times are to be compared within one of them.
+          - { does: times, runs: bench/all.sh turns heavy standby burst load }
+          - { does: cold, runs: bench/all.sh cold }
+          - { does: faults, runs: bench/all.sh faults }
     name: ${{ matrix.does }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: ci/cluster.sh
       - name: ${{ matrix.runs }}
         run: |

@@ -11,8 +11,8 @@ use mayfly_wire::init::Moment;
 use mayfly_wire::init::guest_client::GuestClient;
 use mayfly_wire::v1::function_client::FunctionClient;
 use mayfly_wire::v1::{
-    BeginRequest, InvokeEnd, InvokeRequest, InvokeStart, ReadyAnswer, ReadyRequest, invoke_answer,
-    invoke_request,
+    BeginRequest, InvokeEnd, InvokeRequest, InvokeStart, ReadyAnswer, ReadyRequest, RecallRequest,
+    Recalled, invoke_answer, invoke_request, recall_answer,
 };
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -72,14 +72,14 @@ impl Machine {
     }
 
     async fn begin(&self, zip: Vec<Vec<u8>>) -> Result<u32, tonic::Status> {
-        let parts = zip.into_iter().map(|zip| BeginRequest { zip, hold: false });
+        let parts = zip.into_iter().map(|zip| BeginRequest { zip, ..BeginRequest::default() });
         let begun =
             FunctionClient::new(self.channel.clone()).begin(tokio_stream::iter(parts)).await?;
         Ok(begun.into_inner().files)
     }
 
     async fn hold(&self) {
-        let held = [BeginRequest { zip: Vec::new(), hold: true }];
+        let held = [BeginRequest { hold: true, ..BeginRequest::default() }];
         FunctionClient::new(self.channel.clone()).begin(tokio_stream::iter(held)).await.unwrap();
     }
 
@@ -105,7 +105,7 @@ impl Machine {
             timeout_ms: timeout,
             function_arn: "arn:f".into(),
             trace_id: "Root=1".into(),
-            client_context: String::new(),
+            ..InvokeStart::default()
         };
         let said = std::iter::once(invoke_request::Is::Start(start))
             .chain(payload.chunks(1 << 20).map(|part| invoke_request::Is::Payload(part.to_vec())))
@@ -124,6 +124,21 @@ impl Machine {
     }
 }
 
+impl Machine {
+    async fn recall(&self) -> Result<(Recalled, Vec<u8>), tonic::Status> {
+        let mut client = FunctionClient::new(self.channel.clone());
+        let mut answers = client.recall(RecallRequest {}).await?.into_inner();
+        let (mut recalled, mut event) = (Recalled::default(), Vec::new());
+        while let Some(answer) = answers.message().await? {
+            match answer.is.unwrap() {
+                recall_answer::Is::Recalled(it) => recalled = it,
+                recall_answer::Is::Payload(part) => event.extend(part),
+            }
+        }
+        Ok((recalled, event))
+    }
+}
+
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
 }
@@ -133,6 +148,7 @@ async fn a_function_in_its_machine() {
     answers_its_one_event().await;
     says_its_own_errors().await;
     fails_before_it_starts().await;
+    keeps_its_first_reason().await;
     dies_at_work().await;
     runs_out_of_time().await;
     waits_to_be_restored().await;
@@ -189,7 +205,14 @@ async fn says_its_own_errors() {
               -d '{"errorType":"Bad","errorMessage":"no"}' "$api/invocation/$(id)/error"; sleep 60"#,
     )
     .await;
-    let (_, end) = machine.invoke(b"{}", 5000).await.unwrap();
+    assert_eq!(machine.recall().await.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    let (_, end) = machine.invoke(br#"{"b":2}"#, 5000).await.unwrap();
+    let (recalled, event) = machine.recall().await.unwrap();
+    assert_eq!(text(&event), r#"{"b":2}"#);
+    assert_eq!(recalled.start.unwrap().request_id, "the-id");
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
+    assert!((now - 5_000_000..=now).contains(&recalled.came_micros));
+    assert_eq!(recalled.end.as_ref(), Some(&end));
     let failure = end.failure.unwrap();
     assert_eq!(failure.kind, "Bad.Thing");
     assert_eq!(text(&failure.body), r#"{"errorType":"Bad","errorMessage":"no"}"#);
@@ -202,6 +225,20 @@ async fn fails_before_it_starts() {
     assert_eq!(failure.kind, "Runtime.ExitError");
     assert!(text(&failure.body).contains("Runtime exited with error: exit status 3"));
     assert_eq!(text(&ready.log), "no module\n");
+}
+
+/// One that says why it cannot start, and exits. Whoever sends it an event later is told why, and not that it exited.
+async fn keeps_its_first_reason() {
+    let mut machine = Machine::start(
+        r#"curl -sS -o /dev/null -H 'Lambda-Runtime-Function-Error-Type: No.Module' \
+              -d '{"errorType":"NoModule"}' "$api/init/error"; exit 1"#,
+    )
+    .await;
+    assert_eq!(machine.ready().await.failure.unwrap().kind, "No.Module");
+    let ended = machine.processes[1].wait();
+    assert!(tokio::time::timeout(Duration::from_secs(1), ended).await.is_err());
+    let (_, end) = machine.invoke(b"{}", 5000).await.unwrap();
+    assert_eq!(end.failure.unwrap().kind, "No.Module");
 }
 
 async fn dies_at_work() {

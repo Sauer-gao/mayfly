@@ -7,7 +7,7 @@ use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use mayfly_wire::init::guest_server::{Guest, GuestServer};
@@ -15,9 +15,11 @@ use mayfly_wire::init::{ConfigureAnswer, ConfigureRequest, HookAnswer, HookReque
 use mayfly_wire::v1::function_server::{Function, FunctionServer};
 use mayfly_wire::v1::{
     BeginAnswer, BeginRequest, Failure, InvokeAnswer, InvokeEnd, InvokeRequest, InvokeStart,
-    ReadyAnswer, ReadyRequest, invoke_answer, invoke_request,
+    ReadyAnswer, ReadyRequest, RecallAnswer, RecallRequest, Recalled, invoke_answer,
+    invoke_request, recall_answer,
 };
 use mayfly_wire::{CHUNK, MOST_PAYLOAD};
+use rustix::time::{ClockId, Timespec, clock_settime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -25,7 +27,7 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::inside::{Event, Inside, Outcome, Phase, failure};
+use crate::inside::{Event, Inside, Outcome, Phase, failure, hold};
 use crate::{api, code, run};
 
 /// Where the function finds the Runtime API. On Lambda it is 127.0.0.1:9001 too.
@@ -157,17 +159,20 @@ impl Guest for Answers {
 #[tonic::async_trait]
 impl Function for Answers {
     type InvokeStream = Pin<Box<dyn Stream<Item = Result<InvokeAnswer, Status>> + Send>>;
+    type RecallStream = Pin<Box<dyn Stream<Item = Result<RecallAnswer, Status>> + Send>>;
 
     async fn begin(
         &self,
         request: Request<Streaming<BeginRequest>>,
     ) -> Result<Response<BeginAnswer>, Status> {
         let mut said = request.into_inner();
-        let (mut zip, mut hold) = (Vec::new(), false);
+        let (mut zip, mut hold, mut clock) = (Vec::new(), false, 0);
         while let Some(part) = said.message().await? {
             zip.extend_from_slice(&part.zip);
             hold |= part.hold;
+            clock = clock.max(part.clock_micros);
         }
+        set_clock(clock)?;
         let mut files = 0;
         if !zip.is_empty() {
             let root = std::env::var_os("LAMBDA_TASK_ROOT").unwrap_or_else(|| "/var/task".into());
@@ -202,7 +207,16 @@ impl Function for Answers {
         request: Request<Streaming<InvokeRequest>>,
     ) -> Result<Response<Self::InvokeStream>, Status> {
         let (start, payload) = receive(request.into_inner()).await?;
+        set_clock(start.clock_micros)?;
         let began = Instant::now();
+        let recalled = Recalled {
+            start: Some(InvokeStart { clock_micros: 0, ..start.clone() }),
+            came_micros: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |at| at.as_micros() as u64),
+            end: None,
+        };
+        hold(&self.0.had).get_or_insert((recalled, payload.clone()));
         let timeout = Duration::from_millis(start.timeout_ms);
         let id = start.request_id.clone();
         // A function that failed while it started, or while it was restored, has nobody to take an event.
@@ -244,6 +258,9 @@ impl Function for Answers {
                 Bytes::new()
             }
         };
+        if let Some((had, _)) = &mut *hold(&self.0.had) {
+            had.end = Some(end.clone());
+        }
         let answers = (0..payload.len())
             .step_by(CHUNK)
             .map(|at| payload.slice(at..payload.len().min(at + CHUNK)))
@@ -253,6 +270,33 @@ impl Function for Answers {
             .collect::<Vec<_>>();
         Ok(Response::new(Box::pin(tokio_stream::iter(answers))))
     }
+
+    async fn recall(
+        &self,
+        _: Request<RecallRequest>,
+    ) -> Result<Response<Self::RecallStream>, Status> {
+        let Some((recalled, payload)) = hold(&self.0.had).clone() else {
+            return Err(Status::failed_precondition("this machine has had no event"));
+        };
+        let answers = std::iter::once(recall_answer::Is::Recalled(recalled))
+            .chain(payload.chunks(CHUNK).map(|part| recall_answer::Is::Payload(part.to_vec())))
+            .map(|is| Ok(RecallAnswer { is: Some(is) }))
+            .collect::<Vec<_>>();
+        Ok(Response::new(Box::pin(tokio_stream::iter(answers))))
+    }
+}
+
+/// Sets this machine's clock, unless it is 0. Only the wall clock: timeouts are counted by another.
+fn set_clock(micros: u64) -> Result<(), Status> {
+    if micros == 0 {
+        return Ok(());
+    }
+    let at = Timespec {
+        tv_sec: (micros / 1_000_000) as i64,
+        tv_nsec: (micros % 1_000_000 * 1000) as i64,
+    };
+    clock_settime(ClockId::Realtime, at)
+        .map_err(|error| Status::internal(format!("the machine's clock was not set: {error}")))
 }
 
 /// Lambda names the request in the failures that are its own.

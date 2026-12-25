@@ -11,6 +11,8 @@ service Function {
   rpc Ready(ReadyRequest) returns (ReadyAnswer);
   // One event in, one outcome out. A machine takes exactly one.
   rpc Invoke(stream InvokeRequest) returns (stream InvokeAnswer);
+  // The event this machine had and what came of it. The machine remembers both, so a point taken of it has them too.
+  rpc Recall(RecallRequest) returns (stream RecallAnswer);
 }
 
 message BeginRequest {
@@ -18,6 +20,8 @@ message BeginRequest {
   bytes zip = 1;
   // Only unpack: another call, in a fork of this machine, starts the program.
   bool hold = 2;
+  // The machine's clock is set to this before the program starts, in microseconds since 1970. 0 leaves it alone.
+  uint64 clock_micros = 3;
 }
 
 message BeginAnswer {
@@ -45,6 +49,9 @@ message InvokeStart {
   string trace_id = 4;
   // The client context as JSON, already out of its base64.
   string client_context = 5;
+  // The machine's clock is set to this before the function gets its event, in microseconds since 1970. 0 leaves it
+  // alone. Nobody else lives by that clock: the machine is gone after this one event.
+  uint64 clock_micros = 6;
 }
 
 message InvokeRequest {
@@ -76,5 +83,22 @@ message InvokeAnswer {
   oneof is {
     bytes payload = 1;
     InvokeEnd end = 2;
+  }
+}
+
+message RecallRequest {}
+
+message Recalled {
+  InvokeStart start = 1;
+  // What the machine's clock said when the event came, in microseconds since 1970.
+  uint64 came_micros = 2;
+  InvokeEnd end = 3;
+}
+
+message RecallAnswer {
+  oneof is {
+    Recalled recalled = 1;
+    // A part of the event.
+    bytes payload = 2;
   }
 }

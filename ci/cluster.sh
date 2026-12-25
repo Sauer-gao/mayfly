@@ -73,6 +73,11 @@ command = ["/bin/mayfly-runtime"]
 hooks = ["after-start-from-point"]
 TOML
     ./virtax-install-linux-x86_64 up cluster.toml < /dev/null
+    # vx, to look into machines with.
+    curl -fsSLO --retry 5 "$releases/vx-linux-x86_64.tar.gz"
+    curl -fsSL --retry 5 "$releases/SHA256SUMS" | grep ' vx-linux-x86_64.tar.gz$' | sha256sum -c
+    tar xzf vx-linux-x86_64.tar.gz
+    sudo install -m 755 "$(find . -name vx -type f | head -1)" /usr/local/bin/vx
 )
 
 say "The daemon"
@@ -84,6 +89,7 @@ sudo systemd-run -q --unit mayfly --setenv=VIRTAX_API="$ip" --setenv=VIRTAX_API_
     cat > ~/mayfly.env << ENV
 export AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9000 AWS_DEFAULT_REGION=local AWS_PAGER=""
 export AWS_ACCESS_KEY_ID=$id AWS_SECRET_ACCESS_KEY=$secret
+export VIRTAX_API=$ip VIRTAX_API_KEY=$key
 ENV
 )
 for _ in $(seq 60); do curl -sf http://127.0.0.1:9000/healthz && break; sleep 1; done

@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use mayfly_wire::v1::{Failure, InvokeStart};
+use mayfly_wire::v1::{Failure, InvokeStart, Recalled};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// The most of what a function writes that is kept for its caller.
@@ -55,11 +55,13 @@ pub struct Inside {
     slot: Mutex<Slot>,
     came: Notify,
     log: Mutex<VecDeque<u8>>,
+    /// The one event of this machine and what came of it, for whoever looks at the machine afterwards.
+    pub had: Mutex<Option<(Recalled, Bytes)>>,
     /// Asks the function's parent for everything the function had written by now.
     pub drain: mpsc::Sender<oneshot::Sender<()>>,
 }
 
-fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -79,6 +81,7 @@ impl Inside {
             slot: Mutex::default(),
             came: Notify::new(),
             log: Mutex::default(),
+            had: Mutex::default(),
             drain,
         }
     }
@@ -100,12 +103,19 @@ impl Inside {
         });
     }
 
-    /// The function cannot go on. Whoever waits for it, for its start or for its answer, is told.
+    /// The function cannot go on. Whoever waits for it, for its start or for its answer, is told. The first failure stays:
+    /// a runtime that says why it cannot start exits right after, and that it exited is not the reason.
     pub fn fail(&self, failure: Failure) {
         if let Some((_, tell)) = hold(&self.slot).working.take() {
             let _ = tell.send(Outcome::Failed(failure.clone()));
         }
-        self.phase.send_replace(Phase::Failed(failure));
+        self.phase.send_if_modified(|phase| {
+            let first = !matches!(phase, Phase::Failed(_));
+            if first {
+                *phase = Phase::Failed(failure);
+            }
+            first
+        });
     }
 
     /// Gives the function its event. `None` when the machine has had one.

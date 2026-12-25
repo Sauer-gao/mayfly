@@ -25,7 +25,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use virtax::NetworkId;
 
-use crate::functions::{Function, Spec, Starts, arn};
+use crate::functions::{Function, KEEPS, Spec, Starts, arn};
 use crate::pool::{Making, Pool, Refused, Reply};
 use crate::{sigv4, urls};
 
@@ -184,8 +184,12 @@ struct SnapStart {
     apply_on: String,
 }
 
-/// The tag that says how many forks of a function wait ahead of requests.
+/// The tag that says how many forks of a function wait ahead of requests: `2`, or `1-6` for as many as its requests
+/// make worth it.
 const STANDBY: &str = "mayfly:standby";
+
+/// The tag that says how many failed requests of a function are kept to be run again. 0 keeps none.
+const FAILURES: &str = "mayfly:keep-failures";
 
 /// What SnapStart applies to when it is on. Every version is a published one here.
 const PUBLISHED: &str = "PublishedVersions";
@@ -212,6 +216,12 @@ fn unzip(text: &str) -> Result<Vec<u8>, &'static str> {
     BASE64_STANDARD.decode(text).map_err(|_| "Could not unzip uploaded file. It is not base64.")
 }
 
+fn range(text: &str) -> Option<(usize, usize)> {
+    let (least, most) = text.split_once('-').unwrap_or((text, text));
+    let (least, most) = (least.trim().parse().ok()?, most.trim().parse().ok()?);
+    (least <= most).then_some((least, most))
+}
+
 fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     if !is_name(&asks.function_name) {
         return Err("FunctionName is 1 to 40 letters, digits, - and _".into());
@@ -234,8 +244,16 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
     if !(128..=10240).contains(&memory_mib) || !(1..=900).contains(&timeout) {
         return Err("MemorySize is 128 to 10240 and Timeout is 1 to 900".into());
     }
-    let standby = asks.tags.get(STANDBY).map_or(Ok(0), |tag| tag.parse());
-    let standby = standby.map_err(|_| format!("the tag {STANDBY} is a number"))?;
+    let number = |tag: &str, or: usize| {
+        let given = asks.tags.get(tag).map_or(Ok(or), |text| text.parse());
+        given.map_err(|_| format!("the tag {tag} is a number"))
+    };
+    let keeps = number(FAILURES, KEEPS)?;
+    let (standby, standby_most) = match asks.tags.get(STANDBY).map(|tag| range(tag)) {
+        None => (0, 0),
+        Some(Some(range)) => range,
+        Some(None) => return Err(format!("the tag {STANDBY} is a number, or two as in 1-6")),
+    };
     let starts = match asks.snap_start.apply_on.as_str() {
         "" | "None" => Starts::InFork,
         PUBLISHED => Starts::BeforePoint,
@@ -261,6 +279,8 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
         cpus: memory_mib.div_ceil(1769) as u32,
         timeout: Duration::from_secs(timeout),
         standby,
+        standby_most,
+        keeps,
         network,
         starts,
         runtime: asks.runtime,
@@ -377,7 +397,8 @@ fn asked_before(daemon: &Daemon, name: &str) -> Option<Create> {
         },
         // It was accepted when the function was made.
         tags: [
-            (STANDBY.to_owned(), old.standby.to_string()),
+            (STANDBY.to_owned(), format!("{}-{}", old.standby, old.standby_most.max(old.standby))),
+            (FAILURES.to_owned(), old.keeps.to_string()),
             (REPEATS.0.to_owned(), REPEATS.1.to_owned()),
         ]
         .into(),
@@ -438,7 +459,8 @@ async fn describe(State(daemon): Shared, Path(name): Path<String>) -> Response {
             "InitMicros": function.init_micros,
             "Steps": function.steps,
             "Starts": function.starts,
-            "Standby": function.standby,
+            "Standby": [function.standby, function.standby_most],
+            "KeepsFailures": function.keeps,
             "Waiting": daemon.pool.waiting(name),
         });
     }
@@ -495,6 +517,7 @@ pub fn start(headers: &HeaderMap, name: &str) -> InvokeStart {
         function_arn: arn(name),
         trace_id: text("x-amzn-trace-id").unwrap_or_else(trace),
         client_context: context.and_then(|c| String::from_utf8(c).ok()).unwrap_or_default(),
+        clock_micros: 0,
     }
 }
 
@@ -604,6 +627,8 @@ mod tests {
         assert_eq!(made.command, ["app.handler"]);
         assert_eq!(made.zip, b"PK\x05\x06");
         assert_eq!(made.starts, Starts::InFork);
+        assert_eq!((range("2"), range("1-6")), (Some((2, 2)), Some((1, 6))));
+        assert_eq!((range("6-1"), range("many"), range("-")), (None, None, None));
         assert!(asks(r#"{"FunctionName":"f","Code":{"S3Bucket":"b"}}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{}}"#).is_err());
         assert!(asks(r#"{"FunctionName":"f","Code":{"ImageUri":"i"},"MemorySize":64}"#).is_err());
