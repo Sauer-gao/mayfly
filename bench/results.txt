@@ -1,0 +1,77 @@
+# bench/all.sh on 26 December 2026: a laptop, three levels of virtualization deep, 8 processors and 5 GB for virtax
+
+## cold: no point to start from
+  ms                         count       p50       p95       max
+  python, whole                  8      5598      7218      7218
+    disk of the image            8      1039      2444      2444
+    boot                         8      3707      5216      5216
+    start of the function         8       495       973       973
+  node, whole                    8      7130      7953      7953
+    disk of the image            8      1337      2050      2050
+    boot                         8      3817      4559      4559
+    start of the function         8      1766      2445      2445
+
+## turns: no fork waiting
+  ms               p50       p95       max
+bench-rust: 20 requests, 0 failed
+  whole          820.6    1799.8    2053.2
+  disk             8.0    1126.3    1362.1
+  start          666.7     759.2     886.6
+  init             0.0       0.0       0.0
+  function        41.2      83.2      87.8
+bench-python: 20 requests, 0 failed
+  whole         1672.8    2021.1    2057.0
+  disk             9.5      20.7      25.4
+  start          705.1     895.6     934.5
+  init           931.0    1100.2    1109.5
+  function        15.0      20.0      20.0
+bench-python-snap: 20 requests, 0 failed
+  whole         1641.2    1947.4    4081.2
+  disk             9.7      14.6    2483.2
+  start          771.9     929.3     935.3
+  init             0.0       0.0       0.0
+  function       793.0     929.2     931.5
+bench-node: 20 requests, 0 failed
+  whole         2392.5    3328.0    3971.8
+  disk             9.5      25.3      34.5
+  start          689.3     853.0     895.0
+  init          1564.7    2276.4    2463.0
+  function        91.4     134.1    1366.8
+
+## heavy: a function that loads a table first
+  ms               p50       p95       max
+bench-table: 20 requests, 0 failed
+  whole         4201.3    5828.1    5957.3
+  disk            10.8     158.7     352.9
+  start          833.4    1109.1    1191.8
+  init          3218.7    4809.5    4817.1
+  function        11.2      18.3      20.2
+bench-table-snap: 20 requests, 0 failed
+  whole         1852.0    2362.9    2618.2
+  disk            12.1      50.7     281.8
+  start          928.7    1213.6    2023.2
+  init             0.0       0.0       0.0
+  function       786.5    1040.1    1044.7
+
+## standby: a fork waiting
+  ms               p50       p95       max
+bench-python-ready: 20 requests, 0 failed
+  whole           38.7     119.7     129.5
+  disk             0.0       0.0       0.0
+  start            0.0       0.0       0.0
+  init             0.0       0.0       0.0
+  function        20.0      54.7      56.6
+bench-node-ready: 20 requests, 0 failed
+  whole          105.6     432.2     785.5
+  disk             0.0       0.0       0.0
+  start            0.0     241.9     608.5
+  init             0.0       0.0       0.0
+  function        88.3     167.9     353.5
+
+## burst: requests at once, no fork waiting
+  ms                         count       p50       p95       max
+  1 at once                      5      1587      1961      1961
+  2 at once                     10      2003      2712      2712
+  4 at once                     20      4144      4494      4588
+  8 at once                     40      6834      8208      8861
+  failed: 0

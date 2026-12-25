@@ -1,0 +1,166 @@
+
+$ aws --version
+aws-cli/2.31.35 Python/3.14.4 Linux/6.18.33.2-microsoft-standard-WSL2 source/x86_64.ubuntu.26
+
+$ zip -q python.zip app.py; zip -q node.zip index.mjs
+
+$ aws lambda create-function --function-name python --runtime python3.13 --handler app.handler --memory-size 256 --timeout 10 \
+    --role arn:aws:iam::000000000000:role/none --zip-file fileb://python.zip
+{
+    "FunctionName": "python",
+    "FunctionArn": "arn:aws:lambda:local:000000000000:function:python",
+    "Runtime": "python3.13",
+    "Handler": "app.handler",
+    "Timeout": 10,
+    "MemorySize": 256,
+    "Version": "$LATEST",
+    "State": "Pending",
+    "StateReason": "The function is being created.",
+    "PackageType": "Zip",
+    "SnapStart": {
+        "ApplyOn": "None",
+        "OptimizationStatus": "Off"
+    }
+}
+
+$ until [ "$(aws lambda get-function-configuration --function-name python --query State --output text)" != Pending ]; do sleep 1; done
+
+$ aws lambda get-function --function-name python
+{
+    "Configuration": {
+        "FunctionName": "python",
+        "FunctionArn": "arn:aws:lambda:local:000000000000:function:python",
+        "Runtime": "python3.13",
+        "Handler": "app.handler",
+        "Timeout": 10,
+        "MemorySize": 256,
+        "LastModified": "2026-12-25T16:45:41.782362137Z",
+        "Version": "1",
+        "Environment": {
+            "Variables": {}
+        },
+        "State": "Active",
+        "LastUpdateStatus": "Successful",
+        "PackageType": "Zip",
+        "SnapStart": {
+            "ApplyOn": "None",
+            "OptimizationStatus": "Off"
+        }
+    },
+    "Code": {
+        "RepositoryType": "ECR",
+        "ImageUri": "public.ecr.aws/lambda/python:3.13"
+    }
+}
+
+$ aws lambda invoke --function-name python --cli-binary-format raw-in-base64-out --payload '{"name": "request 1"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello": "request 1", "served": 1, "found_left_behind": false, "uuid4": "e66c5dd8-5f4a-4150-bc6f-fea5a1085d56", "random": 0.12944974302587997, "started_s_ago": 0.059, "remaining_ms": 9988, "request_id": "3719e53c-bdba-4beb-8df0-58ba98061143"}
+
+$ aws lambda invoke --function-name python --cli-binary-format raw-in-base64-out --payload '{"name": "request 2"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello": "request 2", "served": 1, "found_left_behind": false, "uuid4": "e84ccd31-519c-4dbf-a46f-181eb2089726", "random": 0.6244304837837897, "started_s_ago": 0.088, "remaining_ms": 9989, "request_id": "a9a16560-6ede-48eb-8d37-1c850bed42bf"}
+
+$ aws lambda invoke --function-name python --cli-binary-format raw-in-base64-out --payload '{"name": "request 3"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello": "request 3", "served": 1, "found_left_behind": false, "uuid4": "dbebc5dc-98a7-4ac6-9369-7d6c43beb653", "random": 0.7839075599094324, "started_s_ago": 0.079, "remaining_ms": 9987, "request_id": "54c0195a-d0d4-4beb-b27b-6a74887fdf5c"}
+
+$ aws lambda invoke --function-name python --log-type Tail --query LogResult --output text answer.json | base64 -d
+START RequestId: b3874a19-1a23-4d32-8a93-9d7ff67a3f8f Version: 1
+event: {}
+END RequestId: b3874a19-1a23-4d32-8a93-9d7ff67a3f8f
+REPORT RequestId: b3874a19-1a23-4d32-8a93-9d7ff67a3f8f	Duration: 14.39 ms	Billed Duration: 15 ms	Memory Size: 256 MB	Max Memory Used: 36 MB	Init Duration: 3079.93 ms	
+
+$ aws lambda delete-function --function-name python
+
+$ aws lambda create-function --function-name node --runtime nodejs22.x --handler index.handler --memory-size 256 --timeout 10 \
+    --role arn:aws:iam::000000000000:role/none --zip-file fileb://node.zip
+{
+    "FunctionName": "node",
+    "FunctionArn": "arn:aws:lambda:local:000000000000:function:node",
+    "Runtime": "nodejs22.x",
+    "Handler": "index.handler",
+    "Timeout": 10,
+    "MemorySize": 256,
+    "Version": "$LATEST",
+    "State": "Pending",
+    "StateReason": "The function is being created.",
+    "PackageType": "Zip",
+    "SnapStart": {
+        "ApplyOn": "None",
+        "OptimizationStatus": "Off"
+    }
+}
+
+$ until [ "$(aws lambda get-function-configuration --function-name node --query State --output text)" != Pending ]; do sleep 1; done
+
+$ aws lambda get-function --function-name node
+{
+    "Configuration": {
+        "FunctionName": "node",
+        "FunctionArn": "arn:aws:lambda:local:000000000000:function:node",
+        "Runtime": "nodejs22.x",
+        "Handler": "index.handler",
+        "Timeout": 10,
+        "MemorySize": 256,
+        "LastModified": "2026-12-25T16:45:59.605674269Z",
+        "Version": "1",
+        "Environment": {
+            "Variables": {}
+        },
+        "State": "Active",
+        "LastUpdateStatus": "Successful",
+        "PackageType": "Zip",
+        "SnapStart": {
+            "ApplyOn": "None",
+            "OptimizationStatus": "Off"
+        }
+    },
+    "Code": {
+        "RepositoryType": "ECR",
+        "ImageUri": "public.ecr.aws/lambda/nodejs:22"
+    }
+}
+
+$ aws lambda invoke --function-name node --cli-binary-format raw-in-base64-out --payload '{"name": "request 1"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello":"request 1","served":1,"found_left_behind":false,"uuid4":"2e780784-c68c-4138-b297-d6cfb714a6f9","random":0.4853051526646872,"started_s_ago":0.164,"remaining_ms":9922,"request_id":"ea886555-ebbb-4ef9-9877-54d597167622"}
+
+$ aws lambda invoke --function-name node --cli-binary-format raw-in-base64-out --payload '{"name": "request 2"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello":"request 2","served":1,"found_left_behind":false,"uuid4":"5c7c644b-2a53-4adf-bc4f-4b3b4832854a","random":0.14761172109674314,"started_s_ago":0.167,"remaining_ms":9919,"request_id":"2d63d6d5-d1c7-42b8-83fa-9bbb9a71c7df"}
+
+$ aws lambda invoke --function-name node --cli-binary-format raw-in-base64-out --payload '{"name": "request 3"}' answer.json; cat answer.json; echo
+{
+    "StatusCode": 200,
+    "ExecutedVersion": "1"
+}
+{"hello":"request 3","served":1,"found_left_behind":false,"uuid4":"21dea10d-1fe0-4dfe-a082-63c5b36096c1","random":0.5723622192007136,"started_s_ago":0.173,"remaining_ms":9912,"request_id":"3d5ad2aa-f1c4-47af-bcf8-674fd457c8ab"}
+
+$ aws lambda invoke --function-name node --log-type Tail --query LogResult --output text answer.json | base64 -d
+START RequestId: e6290b9f-7928-4a14-af62-0bae3d1db673 Version: 1
+2026-12-25T16:46:15.023Z	e6290b9f-7928-4a14-af62-0bae3d1db673	INFO	event: {}
+END RequestId: e6290b9f-7928-4a14-af62-0bae3d1db673
+REPORT RequestId: e6290b9f-7928-4a14-af62-0bae3d1db673	Duration: 94.55 ms	Billed Duration: 95 ms	Memory Size: 256 MB	Max Memory Used: 42 MB	Init Duration: 2119.15 ms	
+
+$ aws lambda delete-function --function-name node
+
+$ aws lambda list-functions
+{
+    "Functions": []
+}

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Makes the functions it needs, measures them, prints every number the README has, and removes them. Its parts run one
-# after another, for two at once would slow each other. All of them take about a quarter of an hour on a laptop.
+# after another, for two at once would slow each other. All of them take about thirteen minutes on a laptop.
 #   cold     what a request would wait for with no point to start from: a disk of the image, the boot, the code, the
 #            start of the function. Each round is a deployment
 #   turns    small functions, one request at a time
@@ -15,7 +15,7 @@ rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5}
 export AWS_PAGER="" MAYFLY=$base
 snap="--snap-start ApplyOn=PublishedVersions"
 work=$(mktemp -d)
-drop() { for name; do aws lambda delete-function --function-name "bench-$name" 2> /dev/null || true; done; }
+drop() { local name; for name; do aws lambda delete-function --function-name "bench-$name" 2> /dev/null || true; done; }
 trap 'drop python python-snap node rust table table-snap python-ready node-ready; rm -rf "$work"' EXIT
 
 make() { # NAME RUNTIME HANDLER EXAMPLE MEMORY MORE…: a function bench-NAME, waited for
@@ -45,11 +45,14 @@ row() { # LABEL FILE COLUMN: median, p95 and most of a column of numbers
 title() { printf '\n## %s\n  %-22s %9s %9s %9s %9s\n' "$1" ms count p50 p95 max; }
 
 cold() {
+    local n kind
     for n in $(seq "$cold"); do
         for kind in python node; do
             # shellcheck disable=SC2086
             make "$kind" ${!kind} $snap --tags mayfly:repeats-randomness=accepted
-            aws lambda get-function --function-name "bench-$kind" |
+            # The AWS CLI leaves out what AWS has not told it of.
+            curl -s --noproxy '*' --aws-sigv4 "aws:amz:$AWS_DEFAULT_REGION:lambda" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+                "$base/2015-03-31/functions/bench-$kind" |
                 jq -r '.Mayfly.Steps | "\(.image_ms + .boot_ms + .code_ms + .init_ms) \(.image_ms) \(.boot_ms) \(.init_ms)"' >> "$work/cold.$kind"
         done
     done
