@@ -1,7 +1,7 @@
 #!/bin/bash
 # Walks through mayfly, for a screen recording. `prepare` deploys the functions first, which takes about a minute, and
 # `show` is what to record, which takes about two. `clean` removes them.
-# Needs what tests/acceptance.sh needs. usage: demo/demo.sh prepare|show|clean     PACE=1
+# Needs what tests/acceptance.sh needs, mayfly and vx among it. usage: demo/demo.sh prepare|show|clean     PACE=1
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd) base=${AWS_ENDPOINT_URL_LAMBDA:?}
 export AWS_PAGER=""
@@ -21,24 +21,31 @@ create() { aws lambda create-function --role $role --timeout 30 "$@" | jq -c '{F
 timed="curl -s -o /dev/null -w '%{time_total} s in %header{x-mayfly-machine}\n' \$URL"
 page() { clear; says "$1"; }
 clean() {
-    for name in hello node table table-snap; do aws lambda delete-function --function-name "$name" > /dev/null 2>&1; done
+    for name in hello shop table table-snap; do aws lambda delete-function --function-name "$name" > /dev/null 2>&1; done
 }
 
 prepare() {
-    clean; code python; code node; code heavy
-    create --function-name node --runtime nodejs22.x --handler index.handler --zip-file fileb://node.zip --memory-size 256 --tags mayfly:standby=1
+    clean; code python; code shop; code heavy
+    # A Python that is told to abort then writes where it was.
+    create --function-name shop --runtime python3.13 --handler app.handler --zip-file fileb://shop.zip --memory-size 256 \
+        --timeout 3 --environment 'Variables={PYTHONFAULTHANDLER=1}'
     create --function-name table --runtime python3.13 --handler app.handler --zip-file fileb://heavy.zip --memory-size 512
     # shellcheck disable=SC2086
     create --function-name table-snap --runtime python3.13 --handler app.handler --zip-file fileb://heavy.zip --memory-size 512 $snap
-    ready node table table-snap
+    ready shop table table-snap
+}
+
+kept() { # TEXT: the beginning of the id of the kept request that says so, once there is one
+    until mayfly failures shop | grep -q "$1"; do sleep 0.2; done
+    mayfly failures shop | grep -m1 "$1" | cut -c1-6
 }
 
 show() {
-    code node; code python
+    code python; cp "$here/examples/shop/app.py" shop.py
     aws lambda delete-function --function-name hello > /dev/null 2>&1
     export ROLE=$role URL=$base/_
-    page "mayfly: a Lambda-compatible endpoint on virtax. Every request gets a machine of its own."
-    says "Recorded on a laptop, three levels of virtualization deep: the times are not virtax's best."
+    page "mayfly: Lambda's API on virtax, with a machine of its own for every request."
+    says "Recorded on one of GitHub's free runners, by the repository's own workflow. Nothing is sped up."
     says "The function is an ordinary Lambda function, and this is the AWS CLI, pointed at mayfly."
     runs "sed -n '/^served/,/left_behind\"/p' app.py"
     sleep 2
@@ -46,29 +53,40 @@ show() {
       --role $ROLE --zip-file fileb://python.zip --memory-size 256 \\
       --tags mayfly:standby=1 | jq -c '{Runtime, State}'"
     says "mayfly boots AWS's own Python image, puts the code in it, and takes a virtax point."
-    ready hello; sleep 4
+    ready hello; sleep 2
     page "'served' is a global counter, and each request leaves a file behind. No request finds either."
     for n in 1 2 3; do
         echo "{\"name\": \"request $n\"}" > event.json
         runs "aws lambda invoke --function-name hello --payload fileb://event.json out.json > said.json
   jq -c '{hello, served, found_left_behind, uuid4}' out.json"
-        sleep 3
+        sleep 1
     done
-    says "Each request ran in a virtual machine of its own. With one waiting ahead, this is what it takes:"
-    for _ in 1 2 3; do runs "$timed/hello/"; sleep 3; done
-    sleep 1
-    page "Some functions are slow to start. This one loads a table of 600,000 rows first."
-    runs "$timed/table/"
-    says "The same with SnapStart: virtax captured it with the table loaded, and it carries on from there."
+    says "Each ran in a virtual machine of its own. This one was waiting, and this one is made for the request:"
+    runs "$timed/hello/"
     runs "$timed/table-snap/"
+    says "The second loads a table of 600,000 rows as it starts. SnapStart spares it that. Without:"
+    runs "$timed/table/"
     sleep 1
-    page "But a copy of a started program has a copy of its random numbers. For Node, that is all of them, so:"
-    runs "aws lambda create-function --function-name node-snap --runtime nodejs22.x --handler index.handler \\
-      --role $ROLE --zip-file fileb://node.zip \\
-      --snap-start ApplyOn=PublishedVersions 2>&1 | fold -s -w 100"
-    sleep 3
-    says "Without SnapStart, Node starts in its own fork, and every id is its own."
-    for _ in 1 2 3; do runs "curl -s \$URL/node/ | jq -c '{served, uuid4}'"; sleep 3; done
+    page "So a point is a request's whole past. This request fails: its coupon is valid in a few seconds."
+    echo "{\"price\": 20, \"coupon\": 5, \"valid_from\": $(($(date +%s) + 8))}" > early.json
+    runs "aws lambda invoke --function-name shop --payload fileb://early.json out.json | jq -c .FunctionError"
+    says "mayfly had recorded nothing. It answered, then took a point of the machine. Now the coupon is valid."
+    runs "mayfly failures shop | cut -c 1-105"
+    ID=$(kept valid); export ID
+    runs "mayfly replay $ID --times 3 | cut -c 1-105"
+    sleep 5
+    page "This request hangs, and is stopped after three seconds."
+    runs "sed -n '/^lock/,/return order/p' shop.py"
+    echo '{"price": 20, "slowly": true}' > hangs.json
+    runs "aws lambda invoke --function-name shop --payload fileb://hangs.json out.json | jq -c .FunctionError"
+    ID=$(kept Timedout); export ID
+    says "Its machine, as the request left it. The process still hangs there, so it can be asked where:"
+    runs "M=\$(mayfly open $ID | grep -om1 'mch_[a-z0-9]*')"
+    runs "vx machine exec \$M -- sh -c 'cat /proc/2/wchan; echo; kill -ABRT 2'; sleep 1"
+    runs "vx machine logs \$M 2>&1 | grep -A3 'most recent call first'"
+    sleep 2
+    says "It took the lock, and waits for itself to let go."
+    mayfly close > /dev/null
     says "One request, one machine. The code, the tests and the numbers are in the repository."
 }
 

@@ -121,6 +121,6 @@ async fn serve(asks: Serve) -> Done {
         }
     };
     axum::serve(listener, server::router(daemon)).with_graceful_shutdown(ends).await?;
-    pool.close(asks.most, asks.starting.max(1)).await;
+    pool.close(asks.most).await;
     Ok(())
 }

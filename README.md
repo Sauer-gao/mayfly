@@ -121,12 +121,14 @@ byte. If all fail alike, one more runs with the clock of now. What can still dif
 | answers from the network | whatever answers now: mayfly does not record it |
 | how threads take turns | differs |
 
-So `mayfly replay` ends with one of three findings: the failure comes every time, it comes only at that time, or it comes
-and goes, and then one of the last three rows is behind it.
+So `mayfly replay` ends with one of three findings: the failure comes every time, it comes only at that time, or it
+comes and goes, and then one of the last three rows is behind it.
 
 - `mayfly replay REQUEST --newest` runs the event in the newest version, and succeeds when no run fails: is it mended?
 - `mayfly open REQUEST` starts a machine as the failed request left its own, for `vx machine exec`. Its files are there,
-  and so is the function's process, unless that ended: after a timeout it still hangs where it hung.
+  and so is the function's process, unless that ended: after a timeout it still hangs where it hung. If a Python
+  function has `PYTHONFAULTHANDLER=1` in its environment, `kill -ABRT 2` in that machine makes it write the line it
+  hangs at, for `vx machine logs` to show.
 - `mayfly event REQUEST` prints the event. `mayfly failures` lists what is kept, and `mayfly forget` removes it.
 
 These commands talk to the cluster, not to the daemon. The first three failures of a version are kept, so a function
@@ -279,7 +281,7 @@ nobody has to sign for those. Every answer names the machine it came from in `x-
 
 - `cargo test` checks the parts that need no virtax: request signatures against AWS's published examples, and the guest
   service with real processes in place of a function, including ones that crash, hang, or answer too much.
-- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 77 checks of isolation,
+- `tests/acceptance.sh` checks a running mayfly from outside, with the unmodified AWS CLI: 80 checks of isolation,
   errors, timeouts, running out of memory, payload limits, signatures, restore hooks, updates, requests at once, and
   failed requests run again.
 - `.github/workflows/live.yml` does both on a new virtax cluster for every push.

@@ -4,7 +4,8 @@
 #   AWS_ENDPOINT_URL_LAMBDA AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION
 # The part replay also runs mayfly and vx, which read VIRTAX_API and VIRTAX_API_KEY. MAYFLY and VX say how to run them,
 # when that is not by their names.
-# The parts share nothing and run at once, each with its functions. usage: tests/acceptance.sh [PART…]
+# The parts share nothing and run at once, each with its functions. One that has not ended after LIMIT seconds is stopped,
+# and what it was waiting for is shown. usage: tests/acceptance.sh [PART…]     LIMIT=600
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 base=${AWS_ENDPOINT_URL_LAMBDA:?}
@@ -70,6 +71,7 @@ python() {
     for n in $(seq 6); do
         curl -s --noproxy '*' -o "$work/at-once.$n" -w '%header{x-mayfly-machine}\n' "$base/_/mayfly-test-py/some/path?n=$n" > "$work/machine.$n" &
     done
+    # shellcheck disable=SC2046
     wait $(jobs -p)
     is "each has a machine of its own" "$(cat "$work"/at-once.* | jq -c .served | sort | uniq -c | tr -s ' ')" " 6 1"
     is "and virtax has six names for them" "$(cat "$work"/machine.* | grep '^mch_' | sort -u | wc -l)" 6
@@ -134,6 +136,7 @@ steady() {
     done
     lambda delete-function --function-name mayfly-test-steady-1 > /dev/null 2> "$work/err"
     is "one that is being made is not removed" "$(grep -c ResourceConflictException "$work/err")" 1
+    # shellcheck disable=SC2046
     wait $(jobs -p)
     is "a function is there from its creation on" "$(xargs -n1 < <(cat "$work"/seen.*) | sort -u | xargs)" 200
     is "and ends up made" "$(settled mayfly-test-steady-3)" Active/Successful
@@ -188,8 +191,20 @@ versions() {
     is "the update is made" "$(settled mayfly-test-new)" Active/Successful
     call mayfly-test-new '{"name":"new"}'
     is "the new code answers" "$(out .hello)" new
+    # Two callers that do not stop for the update.
+    touch "$work/updating"
+    for n in 1 2; do
+        while [ -e "$work/updating" ]; do
+            curl -s --noproxy '*' -o /dev/null -w '%{http_code}\n' "$base/_/mayfly-test-new/"
+        done > "$work/during.$n" &
+    done
     lambda update-function-code --function-name mayfly-test-new --zip-file "$(zipped "$here/examples/python")" > /dev/null
     is "one more is made" "$(settled mayfly-test-new)" Active/Successful
+    sleep 3
+    rm "$work/updating"
+    # shellcheck disable=SC2046
+    wait $(jobs -p)
+    is "no request fails while it is" "$(sort "$work"/during.* | uniq -c | awk '{ print $2, ($1 > 2) }')" "200 1"
     call mayfly-test-new '{"name":"newer"}'
     is "and it is the next version" "$(out .hello) $(said .ExecutedVersion)" "newer 2"
     lambda delete-function --function-name mayfly-test-new > /dev/null
@@ -252,11 +267,31 @@ PY
     is "the old one still fails" "$(grep -o 'the same 1 of 1' <<< "$again")" "the same 1 of 1"
     lambda delete-function --function-name mayfly-test-replay > /dev/null
     is "nothing is kept of a removed function" "$(mayfly failures mayfly-test-replay)" "no failed request is kept"
+    is "one that hangs is made" "$(make mayfly-test-replay python3.13 app.handler "$here/examples/shop" --memory-size 256 --timeout 4 --environment 'Variables={PYTHONFAULTHANDLER=1}')" Active/Successful
+    call mayfly-test-replay '{"price":20,"slowly":true}'
+    machine=$(mayfly open "$(kept 'timed out')" | grep -m1 -o 'mch_[a-z0-9]*')
+    # A Python with a fault handler writes where it is when it is told to abort. It is the function's own process still.
+    # shellcheck disable=SC2086
+    ${VX:-vx} machine exec "$machine" -- sh -c 'kill -ABRT 2; sleep 1'
+    # shellcheck disable=SC2086
+    is "a request that hung says where" "$(${VX:-vx} machine logs "$machine" 2>&1 | grep -c 'app.py", line .* in total')" 1
+    mayfly close > /dev/null
+    lambda delete-function --function-name mayfly-test-replay > /dev/null
 }
 
 [ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions replay
+# Each is a process group, to be stopped with all it started.
+set -m
+declare -A runs
 for part; do
-    (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) &
+    (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) < /dev/null &
+    runs[$part]=$!
+done
+until [ -z "$(jobs -pr)" ] || [ $SECONDS -gt "${LIMIT:-600}" ]; do sleep 0.5; done
+for part; do
+    kill -0 "${runs[$part]}" 2> /dev/null || continue
+    { echo "WRONG $part did not end in time"; ps -eo pgid=,etimes=,args= | awk -v g="${runs[$part]}" '$1 == g' | cut -c1-200; } >> "$all/$part.said"
+    kill -- "-${runs[$part]}"
 done
 wait
 for part; do echo "# $part"; cat "$all/$part.said"; done

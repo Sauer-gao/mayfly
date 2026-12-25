@@ -35,11 +35,15 @@ jobs:
           - { does: times, runs: bench/all.sh turns heavy standby burst load }
           - { does: cold, runs: bench/all.sh cold }
           - { does: faults, runs: bench/all.sh faults }
+          - { does: starting, runs: bench/starting.sh }
     name: ${{ matrix.does }}
     steps:
       - uses: actions/checkout@v5
       - run: ci/cluster.sh
       - name: ${{ matrix.runs }}
+        timeout-minutes: 25
+        env:
+          LIMIT: "400"
         run: |
           set -o pipefail
           . ~/mayfly.env
@@ -48,4 +52,6 @@ jobs:
           { echo "## ${{ matrix.does }}"; echo '```'; cat told; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $code
       - if: failure()
-        run: sudo journalctl -u mayfly -u mayfly-registry -u virtax-worker -u virtax-control --no-pager -o short-precise | tail -200
+        run: |
+          sudo journalctl -u mayfly -u mayfly-registry -u virtax-worker -u virtax-control --no-pager -o short-precise | tail -200
+          { echo '```'; sudo journalctl -u mayfly --no-pager -o short-precise | tail -60; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

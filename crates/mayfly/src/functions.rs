@@ -352,12 +352,12 @@ pub struct Functions {
     client: Client,
 }
 
-async fn in_time<T>(
+async fn in_time<T, E: Into<Problem>>(
     what: &str,
-    does: impl Future<Output = Result<T, virtax::Error>>,
+    does: impl Future<Output = Result<T, E>>,
 ) -> Result<T, Problem> {
     match tokio::time::timeout(PATIENCE, does).await {
-        Ok(done) => Ok(done?),
+        Ok(done) => done.map_err(Into::into),
         Err(_) => Err(other(format!("{what} took over {} s", PATIENCE.as_secs()))),
     }
 }
@@ -526,7 +526,8 @@ impl Functions {
         }
         let part = |zip| BeginRequest { zip, hold, clock_micros }.encode_to_vec();
         let code = code.into_iter().map(part);
-        let _: BeginAnswer = self.one(machine, BEGIN, code.collect()).await?;
+        let begun = self.one(machine, BEGIN, code.collect());
+        let _: BeginAnswer = in_time("the machine's first answer", begun).await?;
         Ok(())
     }
 
@@ -738,7 +739,7 @@ impl Functions {
     /// The event of a failed request and what came of it, from the memory of its machine.
     pub async fn recall(&self, failed: &Failed) -> Result<(Recalled, Vec<u8>), Problem> {
         let fork = self.after(failed, FORK).await?;
-        let recalled = self.recall_in(&fork.machine).await;
+        let recalled = in_time("recalling the event", self.recall_in(&fork.machine)).await;
         self.discard(&fork.machine).await?;
         recalled
     }

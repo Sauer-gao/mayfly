@@ -16,6 +16,10 @@ use crate::functions::{Answer, Fork, Function, Functions, Made, Problem, Spec};
 /// How far back the requests for a function are counted.
 const LOOKS_BACK: Duration = Duration::from_secs(10);
 
+/// How long a fork may keep its turn. One that takes longer waits for something, not for a processor, and a function that
+/// is slow to start should not hold up the others.
+const TURN: Duration = Duration::from_secs(5);
+
 /// How much a function is asked for, which says how many forks should wait for its next requests.
 #[derive(Default)]
 struct Demand {
@@ -109,6 +113,8 @@ pub struct Pool {
     /// One permit for each fork that is being made. More at once would only make each other late: starting one is work
     /// for a processor, and the first requests are answered sooner when the last ones wait.
     starting: Semaphore,
+    /// Read by whatever makes a fork, until that is where the end of the daemon finds it.
+    forking: tokio::sync::RwLock<()>,
     /// The functions of which a failed request is being kept: one at a time of each.
     keeping: Mutex<HashSet<String>>,
     /// One permit for each request that has a machine.
@@ -181,6 +187,7 @@ impl Pool {
             making: Mutex::default(),
             reading: tokio::sync::Mutex::default(),
             starting: Semaphore::new(starting),
+            forking: tokio::sync::RwLock::default(),
             keeping: Mutex::default(),
             most: Arc::new(Semaphore::new(most)),
             closing: AtomicBool::new(false),
@@ -268,12 +275,29 @@ impl Pool {
         ) -> Option<&'a mut Known> {
             known.get_mut(&function.name).filter(|it| it.function.point == function.point)
         }
+        let _forking = self.forking.read().await;
         let turn = self.starting.acquire().await;
-        if current(&mut hold(&self.known), &function).is_none() {
+        let closing = self.closing.load(Ordering::Relaxed);
+        if current(&mut hold(&self.known), &function)
+            .is_none_or(|it| closing && it.hoping.is_empty())
+        {
             return;
         }
-        let made = self.functions.fork(&function).await;
-        drop(turn);
+        let mut fork = std::pin::pin!(self.functions.fork(&function));
+        let made = match tokio::time::timeout(TURN, &mut fork).await {
+            Ok(made) => made,
+            Err(_) => {
+                drop(turn);
+                fork.await
+            }
+        };
+        if made.is_err() {
+            // An update removes the point of the version before. The requests that hope get forks of the new one then,
+            // once it is known here.
+            if let Err(problem) = self.refresh().await {
+                eprintln!("mayfly: the functions could not be read: {problem}");
+            }
+        }
         let late = match (current(&mut hold(&self.known), &function), made) {
             (Some(it), Ok(fork)) => {
                 it.came(fork);
@@ -468,17 +492,17 @@ impl Pool {
         Ok(Reply { function, machine, answer: answer?, waits })
     }
 
-    /// Removes every fork before the daemon ends: those that wait, those still being made, and those whose request
-    /// has just been answered.
-    pub async fn close(&self, most: usize, starting: usize) {
+    /// Removes every fork before the daemon ends. First the requests that were accepted get their machines and have them
+    /// removed, then nothing is being made any more, and then only those are left that wait.
+    pub async fn close(&self, most: usize) {
         self.closing.store(true, Ordering::Relaxed);
-        let _all = self.starting.acquire_many(starting as u32).await;
+        let _requests = self.most.acquire_many(most as u32).await;
+        let _forks = self.forking.write().await;
         let waiting: Vec<_> =
             hold(&self.known).values_mut().flat_map(|it| std::mem::take(&mut it.waiting)).collect();
         for fork in waiting {
             self.end(fork).await;
         }
-        let _all = self.most.acquire_many(most as u32).await;
     }
 }
 

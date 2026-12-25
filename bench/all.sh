@@ -11,10 +11,10 @@
 #            many as mayfly finds worth it
 #   faults   what KVM had to do for one request, counted. Only on the worker itself, with sudo, and only when asked for
 # Needs what tests/acceptance.sh needs, and a daemon with --urls.
-# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 3 4" SECONDS_EACH=20
+# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 4 8 12" SECONDS_EACH=15
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd) base=${AWS_ENDPOINT_URL_LAMBDA:?}
-rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5} rates=${RATES:-1 2 3 4} each=${SECONDS_EACH:-20}
+rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5} rates=${RATES:-1 2 4 8 12} each=${SECONDS_EACH:-15}
 export AWS_PAGER="" MAYFLY=$base
 snap="--snap-start ApplyOn=PublishedVersions"
 work=$(mktemp -d)
