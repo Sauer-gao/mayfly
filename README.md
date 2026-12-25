@@ -7,6 +7,10 @@ You deploy with the AWS CLI you already have. For each request mayfly forks a vi
 snapshot, hands it that one request, and destroys it. The next request cannot find a file, a global variable or a
 process that the last one left, because the machine it ran in is gone.
 
+Here it is running, in a minute and a half, without sound:
+
+https://github.com/user-attachments/assets/5537839c-9757-461d-95a9-9f3d265d373b
+
 ```console
 $ export AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9000
 $ aws lambda create-function --function-name hello --runtime python3.13 --handler app.handler \
@@ -22,7 +26,7 @@ $ for n in 1 2 3; do aws lambda invoke --function-name hello --cli-binary-format
 
 The functions are ordinary Lambda functions. They run on the base images AWS publishes, with AWS's own runtimes,
 unchanged. [demo/transcript.txt](demo/transcript.txt) is a whole session with one Python and one Node function.
-[demo/mayfly-demo.mp4](demo/mayfly-demo.mp4) shows it running, in a minute and a half.
+The video is also in the repository, as [demo/mayfly-demo.mp4](demo/mayfly-demo.mp4).
 
 ## How it works
 
