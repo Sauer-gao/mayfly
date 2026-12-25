@@ -22,6 +22,7 @@ $ for n in 1 2 3; do aws lambda invoke --function-name hello --cli-binary-format
 
 The functions are ordinary Lambda functions. They run on the base images AWS publishes, with AWS's own runtimes,
 unchanged. [demo/transcript.txt](demo/transcript.txt) is a whole session with one Python and one Node function.
+[demo/mayfly-demo.mp4](demo/mayfly-demo.mp4) shows it running, in a minute and a half.
 
 ## How it works
 
