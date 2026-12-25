@@ -4,17 +4,19 @@
 //! under it. The service asks it for everything written so far before it answers for the function. What the function
 //! wrote is in the pipes by then, so the loop answers once it has seen both empty, and no line is lost or late.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 
 /// The abstract socket on which the service hears from here. It is no file, so no image can lack its directory and
 /// no user can lack the right to it.
@@ -24,9 +26,18 @@ pub const HEARS: &[u8] = b"mayfly-run";
 pub const WROTE: u8 = 1;
 pub const DRAINED: u8 = 2;
 pub const ENDED: u8 = 3;
+pub const REHEARSED: u8 = 4;
+pub const STARTED: u8 = 5;
+
+/// What the service says before the function's program runs: start it once to no purpose, or in earnest.
+pub const REHEARSE: u8 = b'r';
+pub const START: u8 = b'!';
 
 /// The service starts beside this program, not before it.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The longest a rehearsal takes. One cut short still has read what it read.
+const REHEARSAL: Duration = Duration::from_secs(15);
 
 pub fn run(args: &[OsString]) -> ExitCode {
     let args = match args.first() {
@@ -65,6 +76,56 @@ fn say(service: &mut UnixStream, kind: u8, bytes: &[u8]) -> io::Result<()> {
     service.write_all(&frame)
 }
 
+/// Starts the program and ends it as soon as it asks for work, or cannot start, or takes too long. What that leaves behind
+/// is what the kernel read for it, which it does not have to read again. The process is gone and so is what it left among
+/// the temporary files.
+fn rehearse(program: &OsString, args: &[OsString]) -> io::Result<()> {
+    let temporary = std::env::temp_dir();
+    let there = |dir| -> io::Result<HashSet<_>> {
+        std::fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect()
+    };
+    let before = there(&temporary)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.env("AWS_LAMBDA_RUNTIME_API", listener.local_addr()?.to_string());
+    let mut child = command.process_group(0).spawn()?;
+    let until = Instant::now() + REHEARSAL;
+    while Instant::now() < until && child.try_wait()?.is_none() {
+        match listener.accept() {
+            Ok((caller, _)) => {
+                if asks_for_work(caller).unwrap_or(true) {
+                    break;
+                }
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+    child.wait()?;
+    for new in there(&temporary)?.difference(&before) {
+        let _ = std::fs::remove_dir_all(new).or_else(|_| std::fs::remove_file(new));
+    }
+    Ok(())
+}
+
+/// Whether a request to the Runtime API is one that waits, or says that the start failed. Any other is answered.
+fn asks_for_work(mut caller: TcpStream) -> io::Result<bool> {
+    caller.set_nonblocking(false)?;
+    caller.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut request = [0; 1024];
+    let read = caller.read(&mut request)?;
+    let line = request[..read].split(|byte| *byte == b'\r').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    if ["/invocation/next", "/restore/next", "/error"].iter().any(|path| line.contains(path)) {
+        return Ok(true);
+    }
+    caller
+        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")?;
+    Ok(false)
+}
+
 fn start(program: &OsString, args: &[OsString]) -> io::Result<Child> {
     let mut command = Command::new(program);
     command.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -75,7 +136,18 @@ fn start(program: &OsString, args: &[OsString]) -> io::Result<Child> {
 fn watch(program: &OsString, args: &[OsString]) -> io::Result<ExitStatus> {
     let mut service = reach()?;
     // The service says when: the function's code may still be on its way.
-    service.read_exact(&mut [0; 1])?;
+    let mut says = [0; 1];
+    loop {
+        service.read_exact(&mut says)?;
+        if says != [REHEARSE] {
+            break;
+        }
+        // A program that cannot be rehearsed says why when it is started.
+        if let Err(error) = rehearse(program, args) {
+            eprintln!("mayfly-runtime: the rehearsal: {error}");
+        }
+        say(&mut service, REHEARSED, &[])?;
+    }
     let mut child = match start(program, args) {
         Ok(child) => child,
         Err(error) => {
@@ -84,6 +156,7 @@ fn watch(program: &OsString, args: &[OsString]) -> io::Result<ExitStatus> {
             return Err(io::Error::other(why));
         }
     };
+    say(&mut service, STARTED, &child.id().to_be_bytes())?;
     let process = Pid::from_child(&child);
     let ended = pidfd_open(process, PidfdFlags::empty())?;
     let mut out = child.stdout.take();

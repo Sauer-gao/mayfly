@@ -106,6 +106,9 @@ pub struct Spec {
     pub keeps: usize,
     pub network: Option<NetworkId>,
     pub starts: Starts,
+    /// Whether its program is started once before the point is taken and ended again, when it starts in its forks. The
+    /// files it reads are in the point's memory then, and a fork has not to read them from its disk.
+    pub rehearses: bool,
     /// What AWS's API calls it, given back as it came.
     pub runtime: String,
     pub handler: String,
@@ -232,6 +235,7 @@ impl Function {
             keeps: self.keeps,
             network: self.network.clone(),
             starts: self.starts,
+            rehearses: false,
             runtime: self.runtime.clone(),
             handler: self.handler.clone(),
             role: self.role.clone(),
@@ -525,7 +529,9 @@ impl Functions {
     ) -> Result<virtax::Point, Problem> {
         let began = Instant::now();
         let hold = spec.starts == Starts::InFork;
-        self.begin(machine, &spec.zip, hold, 0).await?;
+        let zip = spec.zip.chunks(CHUNK).map(|part| part.to_vec()).collect();
+        let rehearse = spec.rehearses;
+        self.begin(machine, zip, BeginRequest { hold, rehearse, ..Default::default() }).await?;
         made.code_ms = since(began);
         let init = if hold { Duration::ZERO } else { self.ready(machine).await? };
         made.init_ms = init.as_millis() as u64;
@@ -571,17 +577,12 @@ impl Functions {
     async fn begin(
         &self,
         machine: &MachineId,
-        zip: &[u8],
-        hold: bool,
-        clock_micros: u64,
+        zip: Vec<Vec<u8>>,
+        how: BeginRequest,
     ) -> Result<(), Problem> {
-        let mut code: Vec<_> = zip.chunks(CHUNK).map(|part| part.to_vec()).collect();
-        if code.is_empty() {
-            code.push(Vec::new());
-        }
-        let part = |zip| BeginRequest { zip, hold, clock_micros }.encode_to_vec();
-        let code = code.into_iter().map(part);
-        let begun = self.one(machine, BEGIN, code.collect());
+        let code = zip.into_iter().map(|zip| BeginRequest { zip, ..Default::default() });
+        let said = std::iter::once(how).chain(code).map(|part| part.encode_to_vec());
+        let begun = self.one(machine, BEGIN, said.collect());
         let _: BeginAnswer = in_time("the machine's first answer", begun).await?;
         Ok(())
     }
@@ -613,7 +614,8 @@ impl Functions {
         if function.starts == Starts::InFork {
             let began = Instant::now();
             let begun = async {
-                self.begin(&fork.machine, &[], false, clock_micros).await?;
+                let how = BeginRequest { clock_micros, ..Default::default() };
+                self.begin(&fork.machine, Vec::new(), how).await?;
                 self.ready(&fork.machine).await
             };
             match begun.await {
@@ -782,8 +784,11 @@ impl Functions {
     }
 
     /// The same for somebody to look at. It stays until it is closed.
-    pub async fn open(&self, failed: &Failed) -> Result<MachineId, Problem> {
-        Ok(self.after(failed, OPEN).await?.machine)
+    /// With it comes the number of the function's process in there, or 0 when it had ended.
+    pub async fn open(&self, failed: &Failed) -> Result<(MachineId, u32), Problem> {
+        let machine = self.after(failed, OPEN).await?.machine;
+        let (recalled, _) = in_time("recalling the event", self.recall_in(&machine)).await?;
+        Ok((machine, recalled.process))
     }
 
     /// Removes the machines that were opened.

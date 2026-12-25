@@ -80,9 +80,11 @@ show() {
     echo '{"price": 20, "slowly": true}' > hangs.json
     runs "aws lambda invoke --function-name shop --payload fileb://hangs.json out.json | jq -c .FunctionError"
     ID=$(kept Timedout); export ID
-    says "Its machine, as the request left it. The process still hangs there, so it can be asked where:"
-    runs "M=\$(mayfly open $ID | grep -om1 'mch_[a-z0-9]*')"
-    runs "vx machine exec \$M -- sh -c 'cat /proc/2/wchan; echo; kill -ABRT 2'; sleep 1"
+    sleep 2
+    page "Its machine, as the request left it. The process still hangs there, so it can be asked where:"
+    runs "mayfly open $ID | tee opened"
+    M=$(grep -om1 'mch_[a-z0-9]*' opened) P=$(sed -n 's/.*It is process \([0-9]*\).*/\1/p' opened); export M
+    runs "vx machine exec \$M -- sh -c 'cat /proc/$P/wchan; echo; kill -ABRT $P'; sleep 1"
     runs "vx machine logs \$M 2>&1 | grep -A3 'most recent call first'"
     sleep 2
     says "It took the lock, and waits for itself to let go."

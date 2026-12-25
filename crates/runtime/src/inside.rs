@@ -2,6 +2,7 @@
 //! it has written.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -57,8 +58,12 @@ pub struct Inside {
     log: Mutex<VecDeque<u8>>,
     /// The one event of this machine and what came of it, for whoever looks at the machine afterwards.
     pub had: Mutex<Option<(Recalled, Bytes)>>,
+    /// The number of the function's process, 0 before it starts and after it ends.
+    pub process: AtomicU32,
     /// Asks the function's parent for everything the function had written by now.
     pub drain: mpsc::Sender<oneshot::Sender<()>>,
+    /// Asks the function's parent for a rehearsal of its start.
+    rehearse: mpsc::Sender<oneshot::Sender<()>>,
 }
 
 pub fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -72,7 +77,10 @@ pub fn failure(kind: &str, message: impl Into<String>) -> Failure {
 }
 
 impl Inside {
-    pub fn new(drain: mpsc::Sender<oneshot::Sender<()>>) -> Self {
+    pub fn new(
+        drain: mpsc::Sender<oneshot::Sender<()>>,
+        rehearse: mpsc::Sender<oneshot::Sender<()>>,
+    ) -> Self {
         Self {
             begun: watch::Sender::new(false),
             phase: watch::Sender::new(Phase::Starting),
@@ -82,7 +90,17 @@ impl Inside {
             came: Notify::new(),
             log: Mutex::default(),
             had: Mutex::default(),
+            process: AtomicU32::new(0),
             drain,
+            rehearse,
+        }
+    }
+
+    /// Has the function's program started once and ended again, before it starts in earnest.
+    pub async fn rehearsed(&self) {
+        let (tell, told) = oneshot::channel();
+        if self.rehearse.send(tell).await.is_ok() {
+            let _ = told.await;
         }
     }
 

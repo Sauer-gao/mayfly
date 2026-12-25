@@ -22,6 +22,9 @@ message BeginRequest {
   bool hold = 2;
   // The machine's clock is set to this before the program starts, in microseconds since 1970. 0 leaves it alone.
   uint64 clock_micros = 3;
+  // With hold: start the program once and end it when it first asks for work. The files it read are then in the memory
+  // of the machine, and so in that of its forks, and nothing else of it is.
+  bool rehearse = 4;
 }
 
 message BeginAnswer {
@@ -93,6 +96,8 @@ message Recalled {
   // What the machine's clock said when the event came, in microseconds since 1970.
   uint64 came_micros = 2;
   InvokeEnd end = 3;
+  // The number of the function's process in the machine, or 0 when it has ended.
+  uint32 process = 4;
 }
 
 message RecallAnswer {

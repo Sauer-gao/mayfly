@@ -65,11 +65,16 @@ and removed.
 **Changing** a function's memory, variables or tags needs no upload. The new version is made in a machine that starts
 with a copy of the old one's disk, where the code is. Requests go to the old version until the new one is there.
 
+**Before the point is taken, the function's program is started once and ended again** as soon as it asks for work. The
+process is gone then, but the files it read are in the machine's memory, and so in that of every fork. Without this each
+fork reads them from its own copy of the disk, and requests wait for the disk when it is busy. What the program does
+while it starts is thus done once more than there are requests; `--tags mayfly:rehearse=no` leaves it out.
+
 There are two choices to make for a function, and they are independent.
 
 | | what is in the point | a request with no fork waiting | asked for with |
 |---|---|---|---|
-| default | the booted machine and the code | the function starts in its fork | |
+| default | the booted machine, the code, and what the start reads | the function starts in its fork | |
 | SnapStart | the function too, already started | the function carries on where it was | `--snap-start ApplyOn=PublishedVersions` |
 
 `--tags mayfly:standby=N` keeps N forks ready ahead of requests, each still for one request only. `mayfly:standby=1-8`
@@ -135,9 +140,9 @@ comes and goes, and then one of the last three rows is behind it.
 
 - `mayfly replay REQUEST --newest` runs the event in the newest version, and succeeds when no run fails: is it mended?
 - `mayfly open REQUEST` starts a machine as the failed request left its own, for `vx machine exec`. Its files are there,
-  and so is the function's process, unless that ended: after a timeout it still hangs where it hung. If a Python
-  function has `PYTHONFAULTHANDLER=1` in its environment, `kill -ABRT 2` in that machine makes it write the line it
-  hangs at, for `vx machine logs` to show.
+  and so is the function's process, unless that ended: after a timeout it still hangs where it hung. `mayfly open` says
+  which process it is. If a Python function has `PYTHONFAULTHANDLER=1` in its environment, `kill -ABRT` makes that
+  process write the line it hangs at, for `vx machine logs` to show.
 - `mayfly event REQUEST` prints the event. `mayfly failures` lists what is kept, and `mayfly forget` removes it.
 
 These commands talk to the cluster, not to the daemon. The first three failures of a version are kept, so a function

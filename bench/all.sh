@@ -9,6 +9,8 @@
 #   burst    1, 2, 4 and 8 requests at once, to a function with no fork waiting
 #   load     requests at a steady rate, whether or not the ones before are answered: with no fork waiting, and with as
 #            many as mayfly finds worth it
+#   rehearsal  what it saves to start a function once before its point is taken, one request at a time and eight at once.
+#            Only when asked for
 #   faults   what KVM had to do for one request, counted. Only on the worker itself, with sudo, and only when asked for
 # Needs what tests/acceptance.sh needs, and a daemon with --urls.
 # usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5 RATES="1 2 4 5 6 8" SECONDS_EACH=15
@@ -19,7 +21,7 @@ export AWS_PAGER="" MAYFLY=$base
 snap="--snap-start ApplyOn=PublishedVersions"
 work=$(mktemp -d)
 drop() { local name; for name; do aws lambda delete-function --function-name "bench-$name" > /dev/null 2>&1 || true; done; }
-trap 'drop python python-snap node rust table table-snap python-ready node-ready python-many; rm -rf "$work"' EXIT
+trap 'drop python python-snap node rust table table-snap python-ready node-ready python-many python-not node-not; rm -rf "$work"' EXIT
 
 make() { # NAME RUNTIME HANDLER EXAMPLE MEMORY MORE…: a function bench-NAME, waited for
     local name=bench-$1 runtime=$2 handler=$3 example=$4 memory=$5 state; shift 5
@@ -86,19 +88,21 @@ standby() {
     printf '\n## standby: a fork waiting\n'
     "$here/bench/run.sh" "$rounds" 2 bench-python-ready bench-node-ready
 }
+at_once() { # NAME MANY FILE: adds whether each was answered, and its time
+    local n
+    for n in $(seq "$2"); do
+        curl -s --noproxy '*' -o /dev/null -w '%{http_code} %{time_total}\n' "$base/_/$1/" > "$work/one.$n" &
+    done
+    wait
+    cat "$work"/one.* | awk '{ print ($1 == 200), $2 * 1000 }' >> "$3"
+    rm "$work"/one.*
+    sleep 1
+}
 # shellcheck disable=SC2086
 burst() {
     make python $python
     for _ in $(seq "$bursts"); do
-        for many in 1 2 4 8; do
-            for n in $(seq "$many"); do
-                curl -s --noproxy '*' -o /dev/null -w '%{http_code} %{time_total}\n' "$base/_/bench-python/" > "$work/one.$n" &
-            done
-            wait
-            cat "$work"/one.* | awk '{ print ($1 == 200), $2 * 1000 }' >> "$work/burst.$many"
-            rm "$work"/one.*
-            sleep 1
-        done
+        for many in 1 2 4 8; do at_once bench-python "$many" "$work/burst.$many"; done
     done
     title "burst: requests at once, no fork waiting"
     for many in 1 2 4 8; do row "$many at once" "$work/burst.$many" 2; done
@@ -130,6 +134,20 @@ load() {
             sleep 5
         done
     done
+}
+
+# shellcheck disable=SC2086
+rehearsal() {
+    local kind
+    for kind in python node; do make "$kind" ${!kind}; make "$kind-not" ${!kind} --tags mayfly:rehearse=no; done
+    printf '\n## rehearsal: functions whose start was rehearsed before the point, and the same ones not\n'
+    "$here/bench/run.sh" "$rounds" 1 bench-python bench-python-not bench-node bench-node-not
+    for _ in $(seq "$bursts"); do
+        for kind in python python-not node node-not; do at_once "bench-$kind" 8 "$work/rehearsal.$kind"; done
+    done
+    title "rehearsal: eight requests at once"
+    for kind in python python-not node node-not; do row "$kind" "$work/rehearsal.$kind" 2; done
+    echo "  failed: $(cat "$work"/rehearsal.* | awk '$1 != 1' | wc -l)"
 }
 
 # shellcheck disable=SC2086

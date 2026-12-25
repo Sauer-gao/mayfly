@@ -35,6 +35,7 @@ jobs:
           - { does: times, runs: bench/all.sh turns heavy standby burst load }
           - { does: cold, runs: bench/all.sh cold }
           - { does: faults, runs: bench/all.sh faults }
+          - { does: rehearsal, runs: bench/all.sh rehearsal }
           - { does: starting, runs: bench/starting.sh }
           - { does: clients, runs: tests/clients.sh }
     name: ${{ matrix.does }}

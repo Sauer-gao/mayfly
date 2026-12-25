@@ -7,6 +7,7 @@ use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
@@ -42,7 +43,8 @@ pub async fn serve(socket: &Path) -> Result<(), Problem> {
         _ => {}
     }
     let (drain, asks) = mpsc::channel(1);
-    let inside = Arc::new(Inside::new(drain));
+    let (rehearse, rehearsals) = mpsc::channel(1);
+    let inside = Arc::new(Inside::new(drain, rehearse));
     let function = TcpListener::bind(API).await?;
     let parent = StdUnixListener::bind_addr(&SocketAddr::from_abstract_name(run::HEARS)?)?;
     parent.set_nonblocking(true)?;
@@ -55,7 +57,7 @@ pub async fn serve(socket: &Path) -> Result<(), Problem> {
     tokio::select! {
         ended = calls => ended?,
         ended = axum::serve(function, api::router(inside.clone())) => ended?,
-        ended = hear(UnixListener::from_std(parent)?, inside, asks) => ended?,
+        ended = hear(UnixListener::from_std(parent)?, inside, asks, rehearsals) => ended?,
     }
     Ok(())
 }
@@ -66,10 +68,11 @@ async fn hear(
     listener: UnixListener,
     inside: Arc<Inside>,
     mut asks: mpsc::Receiver<oneshot::Sender<()>>,
+    mut rehearsals: mpsc::Receiver<oneshot::Sender<()>>,
 ) -> io::Result<()> {
     loop {
         let (parent, _) = listener.accept().await?;
-        if let Err(error) = follow(parent, &inside, &mut asks).await {
+        if let Err(error) = follow(parent, &inside, &mut asks, &mut rehearsals).await {
             inside.fail(failure("Runtime.ExitError", format!("Error: Runtime exited: {error}")));
         }
     }
@@ -79,11 +82,22 @@ async fn follow(
     parent: UnixStream,
     inside: &Inside,
     asks: &mut mpsc::Receiver<oneshot::Sender<()>>,
+    rehearsals: &mut mpsc::Receiver<oneshot::Sender<()>>,
 ) -> io::Result<()> {
     let (mut says, mut hears) = parent.into_split();
-    let _ = inside.begun.subscribe().wait_for(|begun| *begun).await;
+    let mut begun = inside.begun.subscribe();
+    loop {
+        tokio::select! {
+            _ = begun.wait_for(|begun| *begun) => break,
+            Some(done) = rehearsals.recv() => {
+                hears.write_all(&[run::REHEARSE]).await?;
+                frame(&mut says).await?;
+                let _ = done.send(());
+            }
+        }
+    }
     inside.begins();
-    hears.write_all(b"!").await?;
+    hears.write_all(&[run::START]).await?;
     // Frames are read by a task of their own: a frame half read must not be dropped when a question comes.
     let (tell, mut frames) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -99,12 +113,17 @@ async fn follow(
         tokio::select! {
             frame = frames.recv() => match frame {
                 Some((run::WROTE, bytes)) => inside.wrote(&bytes),
+                Some((run::STARTED, number)) => {
+                    let number = number.try_into().map_or(0, u32::from_be_bytes);
+                    inside.process.store(number, Relaxed);
+                }
                 Some((run::DRAINED, _)) => {
                     if let Some(ask) = asking.take() {
                         let _ = ask.send(());
                     }
                 }
                 Some((run::ENDED, how)) => {
+                    inside.process.store(0, Relaxed);
                     let how = String::from_utf8_lossy(&how).into_owned();
                     inside.fail(failure(
                         "Runtime.ExitError",
@@ -166,10 +185,11 @@ impl Function for Answers {
         request: Request<Streaming<BeginRequest>>,
     ) -> Result<Response<BeginAnswer>, Status> {
         let mut said = request.into_inner();
-        let (mut zip, mut hold, mut clock) = (Vec::new(), false, 0);
+        let (mut zip, mut hold, mut rehearse, mut clock) = (Vec::new(), false, false, 0);
         while let Some(part) = said.message().await? {
             zip.extend_from_slice(&part.zip);
             hold |= part.hold;
+            rehearse |= part.rehearse;
             clock = clock.max(part.clock_micros);
         }
         set_clock(clock)?;
@@ -182,6 +202,8 @@ impl Function for Answers {
         }
         if !hold {
             self.0.begun.send_replace(true);
+        } else if rehearse {
+            self.0.rehearsed().await;
         }
         Ok(Response::new(BeginAnswer { files }))
     }
@@ -215,6 +237,7 @@ impl Function for Answers {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |at| at.as_micros() as u64),
             end: None,
+            process: 0,
         };
         hold(&self.0.had).get_or_insert((recalled, payload.clone()));
         let timeout = Duration::from_millis(start.timeout_ms);
@@ -275,9 +298,10 @@ impl Function for Answers {
         &self,
         _: Request<RecallRequest>,
     ) -> Result<Response<Self::RecallStream>, Status> {
-        let Some((recalled, payload)) = hold(&self.0.had).clone() else {
+        let Some((mut recalled, payload)) = hold(&self.0.had).clone() else {
             return Err(Status::failed_precondition("this machine has had no event"));
         };
+        recalled.process = self.0.process.load(Relaxed);
         let answers = std::iter::once(recall_answer::Is::Recalled(recalled))
             .chain(payload.chunks(CHUNK).map(|part| recall_answer::Is::Payload(part.to_vec())))
             .map(|is| Ok(RecallAnswer { is: Some(is) }))

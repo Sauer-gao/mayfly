@@ -297,10 +297,11 @@ PY
     is "nothing is kept of a removed function" "$(mayfly failures mayfly-test-replay)" "no failed request is kept"
     is "one that hangs is made" "$(make mayfly-test-replay python3.13 app.handler "$here/examples/shop" --memory-size 256 --timeout 4 --environment 'Variables={PYTHONFAULTHANDLER=1}')" Active/Successful
     call mayfly-test-replay '{"price":20,"slowly":true}'
-    machine=$(mayfly open "$(kept 'timed out')" | grep -m1 -o 'mch_[a-z0-9]*')
+    opened=$(mayfly open "$(kept 'timed out')")
+    machine=$(grep -m1 -o 'mch_[a-z0-9]*' <<< "$opened")
     # A Python with a fault handler writes where it is when it is told to abort. It is the function's own process still.
     # shellcheck disable=SC2086
-    ${VX:-vx} machine exec "$machine" -- sh -c 'kill -ABRT 2; sleep 1'
+    ${VX:-vx} machine exec "$machine" -- sh -c "kill -ABRT $(sed -n 's/.*It is process \([0-9]*\).*/\1/p' <<< "$opened"); sleep 1"
     # shellcheck disable=SC2086
     is "a request that hung says where" "$(${VX:-vx} machine logs "$machine" 2>&1 | grep -c 'app.py", line .* in total')" 1
     mayfly close > /dev/null

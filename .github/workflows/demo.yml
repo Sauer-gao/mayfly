@@ -26,7 +26,7 @@ jobs:
           . ~/mayfly.env
           demo/demo.sh prepare
           sleep 3
-          script -q -e -O out -T time -c 'stty cols 106 rows 28 -echo; demo/demo.sh show' > /dev/null < /dev/null
+          script -q -e -E never -O out -T time -c 'stty cols 106 rows 28; demo/demo.sh show' > /dev/null < /dev/null
           awk '{ t += $(NF - 1) } END { print t " s" }' time
           demo/demo.sh clean
           { echo '```'; tar cz out time | base64 -w 160; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

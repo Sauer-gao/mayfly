@@ -204,6 +204,9 @@ const STANDBY: &str = "mayfly:standby";
 /// The tag that says how many failed requests of a function are kept to be run again. 0 keeps none.
 const FAILURES: &str = "mayfly:keep-failures";
 
+/// The tag with which a function is not started once ahead, for one whose start is not to be repeated.
+const REHEARSES: (&str, &str) = ("mayfly:rehearse", "no");
+
 /// What SnapStart applies to when it is on. Every version is a published one here.
 const PUBLISHED: &str = "PublishedVersions";
 
@@ -303,6 +306,7 @@ fn spec(asks: Create, network: Option<NetworkId>) -> Result<Spec, String> {
         keeps,
         network,
         starts,
+        rehearses: asks.tags.get(REHEARSES.0).is_none_or(|tag| tag != REHEARSES.1),
         runtime: asks.runtime,
         handler: asks.handler,
         role: asks.role,

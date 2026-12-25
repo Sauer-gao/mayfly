@@ -244,14 +244,15 @@ async fn replay(
 }
 
 async fn open(functions: &Functions, failed: &Failed) -> Done {
-    let machine = functions.open(failed).await?;
-    let still = if failed.kind == "Runtime.ExitError" {
-        "The function's process had ended. Its files are there"
-    } else {
-        "The function's process is there with its memory, and so are its files"
+    let (machine, process) = functions.open(failed).await?;
+    let there = match process {
+        0 => "The function's process had ended. Its files are there.".to_owned(),
+        _ => {
+            format!("The function is there with its files and its memory. It is process {process}.")
+        }
     };
     println!(
-        "{machine} is as request {} left its machine. {still}.\n\n  \
+        "{machine} is as request {} left its machine.\n{there}\n\n  \
          vx machine exec {machine} -- sh\n\n\
          It stays until: mayfly close",
         failed.request

@@ -56,12 +56,14 @@ impl Machine {
         let place = tempfile::tempdir().unwrap();
         let (dir, socket) = (place.path().to_owned(), place.path().join("mayfly.sock"));
         std::fs::write(dir.join("bootstrap"), format!("{LIBRARY}{script}")).unwrap();
+        std::fs::create_dir(dir.join("tmp")).unwrap();
         let start = |command: &mut Command| {
             // A proxy of the host's is no part of a machine.
             for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
                 command.env_remove(name);
             }
             command.env("TMP", &dir).env("LAMBDA_TASK_ROOT", dir.join("task"));
+            command.env("TMPDIR", dir.join("tmp"));
             command.stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap()
         };
         let parent =
@@ -155,6 +157,34 @@ async fn a_function_in_its_machine() {
     carries_six_megabytes_and_no_more().await;
     unpacks_its_code().await;
     starts_only_when_told().await;
+    rehearses_its_start().await;
+}
+
+/// The program runs once and is ended when it asks for work, with whatever it started and left behind. Its real start is
+/// as if there had been none before.
+async fn rehearses_its_start() {
+    let machine = Machine::boot(
+        r#"echo started; echo $$ >> "$TMP/starts"; echo left > "$TMPDIR/left.$$"; sleep 60 & echo $! >> "$TMP/children"
+           next
+           curl -sS -o /dev/null -X POST --data-binary "$(ls "$TMPDIR" | wc -l)" "$api/invocation/$(id)/response"; next"#,
+    )
+    .await;
+    let lines = |name| std::fs::read_to_string(machine.place.join(name)).unwrap().lines().count();
+    let ahead = BeginRequest { hold: true, rehearse: true, ..BeginRequest::default() };
+    let begun =
+        FunctionClient::new(machine.channel.clone()).begin(tokio_stream::iter([ahead])).await;
+    begun.unwrap();
+    assert_eq!(lines("starts"), 1);
+    assert_eq!(std::fs::read_dir(machine.place.join("tmp")).unwrap().count(), 0);
+    let child = std::fs::read_to_string(machine.place.join("children")).unwrap();
+    let state = std::fs::read_to_string(format!("/proc/{}/stat", child.trim()));
+    assert!(state.is_err() || state.unwrap().contains(") Z "));
+    machine.begin(Vec::new()).await.unwrap();
+    let ready = machine.ready().await;
+    assert_eq!((ready.failure, text(&ready.log)), (None, "started\n"));
+    assert_eq!(lines("starts"), 2);
+    let (answer, _) = machine.invoke(b"{}", 5000).await.unwrap();
+    assert_eq!(text(&answer).trim(), "1");
 }
 
 async fn starts_only_when_told() {
@@ -209,6 +239,8 @@ async fn says_its_own_errors() {
     let (_, end) = machine.invoke(br#"{"b":2}"#, 5000).await.unwrap();
     let (recalled, event) = machine.recall().await.unwrap();
     assert_eq!(text(&event), r#"{"b":2}"#);
+    assert!(std::path::Path::new(&format!("/proc/{}", recalled.process)).exists());
+    assert_ne!(recalled.process, 0);
     assert_eq!(recalled.start.unwrap().request_id, "the-id");
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
     assert!((now - 5_000_000..=now).contains(&recalled.came_micros));
