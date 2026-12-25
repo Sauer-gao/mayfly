@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use mayfly_wire::v1::InvokeStart;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::functions::{Answer, Fork, Function, Functions, Made, Problem, Spec};
 
@@ -18,7 +18,29 @@ const AHEAD: usize = 4;
 struct Known {
     function: Arc<Function>,
     waiting: VecDeque<Fork>,
+    /// Forks to be made ahead, and how many of them are being made by now.
     coming: usize,
+    begun: usize,
+    /// Requests that found none waiting, and take the next that comes: it began before one of their own would.
+    hoping: VecDeque<oneshot::Sender<Fork>>,
+}
+
+impl Known {
+    fn new(function: Arc<Function>) -> Self {
+        let (waiting, hoping) = Default::default();
+        Self { function, waiting, coming: 0, begun: 0, hoping }
+    }
+
+    /// A fork that was made ahead goes to a request that hopes for one, or waits.
+    fn came(&mut self, mut fork: Fork) {
+        while let Some(request) = self.hoping.pop_front() {
+            match request.send(fork) {
+                Ok(()) => return,
+                Err(back) => fork = back,
+            }
+        }
+        self.waiting.push_back(fork);
+    }
 }
 
 /// A function that is being made, or could not be.
@@ -61,7 +83,7 @@ pub struct Reply {
     pub function: Arc<Function>,
     pub answer: Answer,
     /// How long the request waited for its machine: for the disk, for the start, and for the function's program when
-    /// that starts in the fork. Nothing when a fork was waiting for it.
+    /// that starts in the fork. Nothing when a fork was waiting for it, and all under the start when one was coming.
     pub waits: [Duration; 3],
 }
 
@@ -95,8 +117,7 @@ impl Pool {
         })
     }
 
-    /// Reads the functions from the cluster, now and then every second: another daemon or `mayfly deploy` may have
-    /// changed them.
+    /// Reads the functions from the cluster, now and then every second: a point may have been removed there.
     pub async fn follow(self: Arc<Self>) {
         loop {
             if let Err(problem) = self.refresh().await {
@@ -127,6 +148,8 @@ impl Pool {
                         }
                         if it.function.version != function.version {
                             old.extend(it.waiting.drain(..));
+                            // What comes is of the old version. These requests make their own.
+                            it.hoping.clear();
                         }
                         while it.waiting.len() > function.standby {
                             old.extend(it.waiting.pop_back());
@@ -136,7 +159,7 @@ impl Pool {
                     None => {
                         let name = function.name.clone();
                         let function = Arc::new(function);
-                        known.insert(name, Known { function, waiting: VecDeque::new(), coming: 0 });
+                        known.insert(name, Known::new(function));
                     }
                 }
             }
@@ -164,29 +187,30 @@ impl Pool {
 
     async fn fork_ahead(self: Arc<Self>, function: Arc<Function>) {
         let _turn = self.ahead.acquire().await;
+        if let Some(it) = hold(&self.known).get_mut(&function.name) {
+            it.begun += 1;
+        }
         let made = self.functions.fork(&function).await;
         let failed = made.is_err();
         let late = {
             let mut known = hold(&self.known);
-            let it = known.get_mut(&function.name);
+            let it = known.get_mut(&function.name).map(|it| {
+                it.coming = it.coming.saturating_sub(1);
+                it.begun = it.begun.saturating_sub(1);
+                it
+            });
             match (it, made) {
-                (Some(it), Ok(fork)) => {
-                    it.coming -= 1;
-                    if it.function.version == function.version {
-                        it.waiting.push_back(fork);
-                        None
-                    } else {
-                        Some(fork)
-                    }
-                }
-                (it, Err(problem)) => {
-                    eprintln!("mayfly: {} was not forked: {problem}", function.name);
-                    if let Some(it) = it {
-                        it.coming -= 1;
-                    }
+                (Some(it), Ok(fork)) if it.function.version == function.version => {
+                    it.came(fork);
                     None
                 }
-                (None, Ok(fork)) => Some(fork),
+                (_, Ok(fork)) => Some(fork),
+                (it, Err(problem)) => {
+                    eprintln!("mayfly: {} was not forked: {problem}", function.name);
+                    // The request that hoped for this one makes its own.
+                    it.and_then(|it| it.hoping.pop_front());
+                    None
+                }
             }
         };
         if let Some(fork) = late {
@@ -295,7 +319,11 @@ impl Pool {
         start: InvokeStart,
         payload: &[u8],
     ) -> Result<Reply, Refused> {
-        let (function, fork) = {
+        let Ok(turn) = self.most.clone().try_acquire_owned() else {
+            return Err(Refused::TooMany);
+        };
+        let asked = Instant::now();
+        let (function, fork, hope) = {
             let mut known = hold(&self.known);
             let Some(it) = known.get_mut(name) else {
                 drop(known);
@@ -304,17 +332,22 @@ impl Pool {
                     None => Refused::NoSuchFunction,
                 });
             };
-            (it.function.clone(), it.waiting.pop_front())
+            let fork = it.waiting.pop_front();
+            let hope = (fork.is_none() && it.hoping.len() < it.begun).then(|| {
+                let (request, hope) = oneshot::channel();
+                it.hoping.push_back(request);
+                hope
+            });
+            (it.function.clone(), fork, hope)
         };
-        let Ok(turn) = self.most.clone().try_acquire_owned() else {
-            if let Some(fork) = fork {
-                self.give_back(&function, fork);
-            }
-            return Err(Refused::TooMany);
+        let came = match hope {
+            Some(hope) => hope.await.ok(),
+            None => None,
         };
-        let (fork, waits) = match fork {
-            Some(fork) => (fork, [Duration::ZERO; 3]),
-            None => {
+        let (fork, waits) = match (fork, came) {
+            (Some(fork), _) => (fork, [Duration::ZERO; 3]),
+            (None, Some(fork)) => (fork, [Duration::ZERO, asked.elapsed(), Duration::ZERO]),
+            (None, None) => {
                 let fork = self.functions.fork(&function).await?;
                 let waits = [fork.disk, fork.start, fork.init];
                 (fork, waits)
@@ -332,16 +365,6 @@ impl Pool {
         Ok(Reply { function, answer: answer?, waits })
     }
 
-    fn give_back(self: &Arc<Self>, function: &Function, fork: Fork) {
-        if let Some(it) = hold(&self.known).get_mut(&function.name)
-            && it.function.version == function.version
-        {
-            it.waiting.push_front(fork);
-            return;
-        }
-        self.discard(fork);
-    }
-
     /// Removes every fork before the daemon ends: those that wait, those still being made, and those whose request
     /// has just been answered.
     pub async fn close(&self, most: usize) {
@@ -353,5 +376,32 @@ impl Pool {
             self.end(fork).await;
         }
         let _all = self.most.acquire_many(most as u32).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fork(id: &str) -> Fork {
+        let [disk, start, init] = [Duration::ZERO; 3];
+        Fork { machine: id.into(), disk, start, init }
+    }
+
+    #[test]
+    fn a_fork_goes_to_the_request_that_hopes_longest() {
+        let mut it = Known::new(Arc::new(Function::sample()));
+        let (first, mut gets_first) = oneshot::channel();
+        let (gone, gets_none) = oneshot::channel();
+        let (second, mut gets_second) = oneshot::channel();
+        it.hoping.extend([first, gone, second]);
+        drop(gets_none);
+        for id in ["mch_1", "mch_2", "mch_3"] {
+            it.came(fork(id));
+        }
+        assert_eq!(gets_first.try_recv().unwrap().machine, "mch_1".into());
+        assert_eq!(gets_second.try_recv().unwrap().machine, "mch_2".into());
+        assert_eq!(it.waiting.len(), 1);
+        assert_eq!(it.waiting[0].machine, "mch_3".into());
     }
 }

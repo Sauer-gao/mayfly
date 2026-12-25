@@ -19,7 +19,6 @@ print(json.dumps({"loaded_ms": LOADED_MS}))
 def handler(event, context):
     sku = hashlib.sha256(str(event.get("n", 7)).encode()).hexdigest()[:12]
     (cents,) = table.execute("select cents from price where sku = ?", (sku,)).fetchone()
-    (count,) = table.execute("select count(*) from price").fetchone()
-    # A request may ruin what it was given: the next one has a table of its own.
-    table.execute("delete from price")
-    return {"sku": sku, "cents": cents, "rows": count, "loaded_ms": LOADED_MS}
+    # A request may spoil what it was given: the next one has a table of its own, and finds the price as it was.
+    table.execute("update price set cents = -1 where sku = ?", (sku,))
+    return {"sku": sku, "cents": cents, "loaded_ms": LOADED_MS}

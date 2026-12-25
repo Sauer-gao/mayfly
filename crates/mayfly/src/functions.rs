@@ -598,9 +598,8 @@ fn lambda_env(spec: &Spec, version: u64) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn what_a_point_says_of_its_function() {
-        let kept = |variables: usize| Kept {
+    fn kept(variables: usize) -> Kept {
+        Kept {
             name: "f".into(),
             version: 7,
             image: "public.ecr.aws/lambda/python:3.13".into(),
@@ -614,7 +613,20 @@ mod tests {
             runtime: "python3.13".into(),
             handler: "app.händler".into(),
             init_micros: 5,
-        };
+        }
+    }
+
+    impl Function {
+        /// One that no cluster has.
+        pub fn sample() -> Self {
+            let (point, boot) = ("pnt_0".into(), "dsk_0".into());
+            let env = BTreeMap::new();
+            Self { kept: kept(1), point, boot, network: None, made: None, env }
+        }
+    }
+
+    #[test]
+    fn what_a_point_says_of_its_function() {
         let labels = kept(40).labels().unwrap();
         assert!(labels.len() > 4 && labels.iter().all(|(_, part)| part.chars().count() <= 255));
         let read = Kept::read(&labels.into_iter().collect()).unwrap();

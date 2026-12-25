@@ -1,5 +1,5 @@
-//! mayfly: a Lambda endpoint on virtax. Every request runs in a machine of its own, forked from a function that has
-//! already started, and the machine is gone after it.
+//! mayfly: a Lambda endpoint on virtax. Every request runs in a machine of its own, forked from its function, and the
+//! machine is gone after it.
 
 mod functions;
 mod pool;

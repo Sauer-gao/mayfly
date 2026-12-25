@@ -94,6 +94,26 @@ standby() {
     is "a request finds its machine waiting" "$waited" 0
 }
 
+hooks() {
+    mkdir "$work/hooks"
+    cat > "$work/hooks/app.py" << 'PY'
+import random
+from snapshot_restore_py import register_after_restore
+restored = 0
+@register_after_restore
+def reseed():
+    global restored
+    restored += 1
+    random.seed()
+def handler(event, context):
+    return {"restored": restored, "random": random.random()}
+PY
+    is "python with a restore hook is made" "$(make mayfly-test-hooks python3.13 app.handler "$work/hooks" --memory-size 256 --timeout 8 --snap-start ApplyOn=PublishedVersions)" Active/Successful
+    for _ in 1 2 3; do call mayfly-test-hooks '{}'; out .restored >> "$work/restored"; out .random >> "$work/random"; done
+    is "the hook runs once in every fork" "$(sort "$work/restored" | uniq -c | tr -s ' ')" " 3 1"
+    is "and reseeds random" "$(sort -u "$work/random" | wc -l)" 3
+}
+
 errors() {
     mkdir "$work/bad"
     cat > "$work/bad/app.py" << 'PY'
@@ -152,7 +172,7 @@ versions() {
     is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
 }
 
-[ $# -gt 0 ] || set -- python node plain standby errors versions
+[ $# -gt 0 ] || set -- python node plain standby hooks errors versions
 for part; do
     (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) &
 done
