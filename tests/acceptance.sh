@@ -114,6 +114,28 @@ PY
     is "and reseeds random" "$(sort -u "$work/random" | wc -l)" 3
 }
 
+steady() {
+    # From the moment it is asked for, a function is never unknown: not while it is made, nor right after.
+    seen() { # NAME SECONDS: the HTTP statuses of looking at it all that time
+        local ends=$((SECONDS + $2))
+        while [ $SECONDS -lt $ends ]; do
+            curl -s --noproxy '*' -o /dev/null -w '%{http_code}\n' --aws-sigv4 "aws:amz:$AWS_DEFAULT_REGION:lambda" \
+                --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" "$base/2015-03-31/functions/$1"
+        done | sort -u | tr '\n' ' '
+    }
+    for n in 1 2 3; do
+        lambda create-function --function-name "mayfly-test-steady-$n" --runtime python3.13 --handler app.handler \
+            --role arn:aws:iam::000000000000:role/none --zip-file "$(zipped "$here/examples/python")" > /dev/null
+        seen "mayfly-test-steady-$n" 30 > "$work/seen.$n" &
+        sleep 0.4
+    done
+    lambda delete-function --function-name mayfly-test-steady-1 2> "$work/err"
+    is "one that is being made is not removed" "$(grep -c ResourceConflictException "$work/err")" 1
+    wait $(jobs -p)
+    is "a function is there from its creation on" "$(xargs -n1 < <(cat "$work"/seen.*) | sort -u | xargs)" 200
+    is "and ends up made" "$(settled mayfly-test-steady-3)" Active/Successful
+}
+
 errors() {
     mkdir "$work/bad"
     cat > "$work/bad/app.py" << 'PY'
@@ -172,7 +194,7 @@ versions() {
     is "a removed function is not found" "$(grep -c ResourceNotFoundException "$work/err")" 1
 }
 
-[ $# -gt 0 ] || set -- python node plain standby hooks errors versions
+[ $# -gt 0 ] || set -- python node plain standby hooks steady errors versions
 for part; do
     (work=$all/$part; mkdir "$work"; "$part" > "$all/$part.said" 2>&1) &
 done

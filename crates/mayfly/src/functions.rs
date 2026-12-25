@@ -119,6 +119,7 @@ pub struct Kept {
     pub handler: String,
     /// How long its program took to start: what every request is spared when it started before the point.
     pub init_micros: u64,
+    pub steps: Made,
 }
 
 /// The longest value of a label, in characters, and the most labels these may take of the 64 a point has.
@@ -237,13 +238,16 @@ pub struct Answer {
     pub end: InvokeEnd,
 }
 
-/// The steps of making a function, as they are done.
-#[derive(Clone, Debug, Default, Serialize)]
+/// The steps of making a function, as they are done. A request that had no point to start from would wait for all of
+/// them but the last.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Made {
     pub image_ms: u64,
     pub boot_ms: u64,
     pub code_ms: u64,
     pub init_ms: u64,
+    /// Not known yet when the point gets its labels.
+    #[serde(skip)]
     pub capture_ms: u64,
 }
 
@@ -395,6 +399,7 @@ impl Functions {
             runtime: spec.runtime.clone(),
             handler: spec.handler.clone(),
             init_micros: init.as_micros() as u64,
+            steps: made.clone(),
         };
         // By the first two a point is found. The rest say what it is.
         let mut capture = self.client.machine(machine).capture().name(name);
@@ -613,6 +618,7 @@ mod tests {
             runtime: "python3.13".into(),
             handler: "app.händler".into(),
             init_micros: 5,
+            steps: Made::default(),
         }
     }
 

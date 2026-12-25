@@ -54,6 +54,9 @@ pub struct Pool {
     pub functions: Functions,
     known: Mutex<HashMap<String, Known>>,
     making: Mutex<HashMap<String, Making>>,
+    /// Held from the reading of the functions until they are known. Two readings at once could end in the wrong order,
+    /// and the older would undo what the newer said: a function made meanwhile would be gone for a second.
+    reading: tokio::sync::Mutex<()>,
     ahead: Semaphore,
     /// One permit for each request that has a machine.
     most: Arc<Semaphore>,
@@ -111,6 +114,7 @@ impl Pool {
             functions,
             known: Mutex::default(),
             making: Mutex::default(),
+            reading: tokio::sync::Mutex::default(),
             ahead: Semaphore::new(AHEAD),
             most: Arc::new(Semaphore::new(most)),
             closing: AtomicBool::new(false),
@@ -128,6 +132,7 @@ impl Pool {
     }
 
     pub async fn refresh(self: &Arc<Self>) -> Result<(), Problem> {
+        let _reading = self.reading.lock().await;
         let functions = self.functions.list().await?;
         let mut old = Vec::new();
         {
@@ -243,6 +248,13 @@ impl Pool {
         Some(hold(&self.known).get(name)?.function.clone())
     }
 
+    /// A function by its name, and what is being made of it. A function is known before its making is over, so this looks
+    /// for the making first: the other way around it could miss both.
+    pub fn look(&self, name: &str) -> (Option<Arc<Function>>, Option<Making>) {
+        let making = self.making(name);
+        (self.get(name), making)
+    }
+
     pub fn making(&self, name: &str) -> Option<Making> {
         hold(&self.making).get(name).cloned()
     }
@@ -288,14 +300,21 @@ impl Pool {
         true
     }
 
-    pub async fn remove(self: &Arc<Self>, name: &str) -> Result<bool, Problem> {
-        let failed = hold(&self.making).remove(name).is_some();
-        let known = self.get(name).is_some();
-        if known {
+    /// Removes a function, or what is left of one that could not be made. Not while it is being made: it would be there
+    /// again a moment later.
+    pub async fn remove(self: &Arc<Self>, name: &str) -> Result<(), Refused> {
+        let (known, making) = self.look(name);
+        match making {
+            Some(making) if making.failed.is_none() => return Err(Refused::NotReady(making)),
+            None if known.is_none() => return Err(Refused::NoSuchFunction),
+            _ => {}
+        }
+        hold(&self.making).remove(name);
+        if known.is_some() {
             self.functions.remove(name).await?;
             self.refresh().await?;
         }
-        Ok(known || failed)
+        Ok(())
     }
 
     /// Answers a request. A caller that goes away takes nothing with it: the request has a task of its own, which sees
@@ -323,14 +342,11 @@ impl Pool {
             return Err(Refused::TooMany);
         };
         let asked = Instant::now();
+        let making = self.making(name);
         let (function, fork, hope) = {
             let mut known = hold(&self.known);
             let Some(it) = known.get_mut(name) else {
-                drop(known);
-                return Err(match self.making(name) {
-                    Some(making) => Refused::NotReady(making),
-                    None => Refused::NoSuchFunction,
-                });
+                return Err(making.map_or(Refused::NoSuchFunction, Refused::NotReady));
             };
             let fork = it.waiting.pop_front();
             let hope = (fork.is_none() && it.hoping.len() < it.begun).then(|| {

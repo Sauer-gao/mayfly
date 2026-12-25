@@ -18,9 +18,9 @@ for _ in $(seq "$rounds"); do
 done
 span() { # FUNCTION NAME FIELD DIVISOR
     awk -v of="$1" -v f="$3" -v d="$4" '$1 == of && $2 == 200 { print $f / d }' "$out" | sort -n |
-        awk -v n="$2" '{ v[NR] = $1 } END { if (NR) printf "  %-10s %9.1f %9.1f %9.1f\n", n, v[int((NR + 1) / 2)], v[int(NR * .9 + .999)], v[NR] }'
+        awk -v n="$2" '{ v[NR] = $1 } END { if (NR) printf "  %-10s %9.1f %9.1f %9.1f\n", n, v[int((NR + 1) / 2)], v[int(NR * .95 + .999)], v[NR] }'
 }
-printf '  %-10s %9s %9s %9s\n' ms p50 p90 max
+printf '  %-10s %9s %9s %9s\n' ms p50 p95 max
 for name; do
     echo "$name: $rounds requests, $(awk -v of="$name" '$1 == of && $2 != 200' "$out" | wc -l) failed"
     span "$name" whole 3 0.001

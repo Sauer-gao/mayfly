@@ -348,7 +348,7 @@ fn make(daemon: &Daemon, spec: Spec, status: StatusCode) -> Response {
         let message = format!("An update is in progress for resource: {}", arn(&name));
         return refuse(StatusCode::CONFLICT, "ResourceConflictException", &message);
     }
-    match (daemon.pool.get(&name), daemon.pool.making(&name)) {
+    match daemon.pool.look(&name) {
         (Some(function), _) => (status, axum::Json(of_function(daemon, &function))).into_response(),
         (None, Some(making)) => (status, axum::Json(of_making(&making))).into_response(),
         (None, None) => no_function(&name),
@@ -383,9 +383,9 @@ fn asked_before(daemon: &Daemon, name: &str) -> Option<Create> {
         .into(),
         ..Create::default()
     };
-    match daemon.pool.get(name) {
-        Some(function) => Some(of(function.spec())),
-        None => Some(of((*daemon.pool.making(name)?.spec).clone())),
+    match daemon.pool.look(name) {
+        (Some(function), _) => Some(of(function.spec())),
+        (None, making) => Some(of((*making?.spec).clone())),
     }
 }
 
@@ -413,9 +413,9 @@ async fn list(State(daemon): Shared) -> Response {
 }
 
 fn shown(daemon: &Daemon, name: &str) -> Option<Value> {
-    match daemon.pool.get(name) {
-        Some(function) => Some(of_function(daemon, &function)),
-        None => Some(of_making(&daemon.pool.making(name)?)),
+    match daemon.pool.look(name) {
+        (Some(function), _) => Some(of_function(daemon, &function)),
+        (None, making) => Some(of_making(&making?)),
     }
 }
 
@@ -436,6 +436,7 @@ async fn describe(State(daemon): Shared, Path(name): Path<String>) -> Response {
         answer["Mayfly"] = json!({
             "Point": function.point.to_string(),
             "InitMicros": function.init_micros,
+            "Steps": function.steps,
             "Starts": function.starts,
             "Standby": function.standby,
             "Waiting": daemon.pool.waiting(name),
@@ -447,9 +448,8 @@ async fn describe(State(daemon): Shared, Path(name): Path<String>) -> Response {
 async fn remove(State(daemon): Shared, Path(name): Path<String>) -> Response {
     let name = plain(&name);
     match daemon.pool.remove(name).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => no_function(name),
-        Err(problem) => refused(name, Refused::Problem(problem)),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => refused(name, why),
     }
 }
 
@@ -523,11 +523,8 @@ async fn invoke(
         };
     }
     if says("x-amz-invocation-type", "Event") {
-        if daemon.pool.get(&name).is_none() {
-            return refused(
-                &name,
-                daemon.pool.making(&name).map_or(Refused::NoSuchFunction, Refused::NotReady),
-            );
+        if let (None, making) = daemon.pool.look(&name) {
+            return refused(&name, making.map_or(Refused::NoSuchFunction, Refused::NotReady));
         }
         let accepted = (StatusCode::ACCEPTED, [("x-amzn-requestid", id.clone())]).into_response();
         tokio::spawn(async move {

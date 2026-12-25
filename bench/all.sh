@@ -1,0 +1,103 @@
+#!/bin/bash
+# Makes the functions it needs, measures them, prints every number the README has, and removes them. Its parts run one
+# after another, for two at once would slow each other. All of them take about a quarter of an hour on a laptop.
+#   cold     what a request would wait for with no point to start from: a disk of the image, the boot, the code, the
+#            start of the function. Each round is a deployment
+#   turns    small functions, one request at a time
+#   heavy    a function that is slow to start, with SnapStart and without, one request at a time
+#   standby  functions with a fork waiting, one request at a time
+#   burst    1, 2, 4 and 8 requests at once, to a function with no fork waiting
+# Needs what tests/acceptance.sh needs, and a daemon with --urls.
+# usage: bench/all.sh [PART…]     ROUNDS=20 COLD=8 BURSTS=5
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd) base=${AWS_ENDPOINT_URL_LAMBDA:?}
+rounds=${ROUNDS:-20} cold=${COLD:-8} bursts=${BURSTS:-5}
+export AWS_PAGER="" MAYFLY=$base
+snap="--snap-start ApplyOn=PublishedVersions"
+work=$(mktemp -d)
+drop() { for name; do aws lambda delete-function --function-name "bench-$name" 2> /dev/null || true; done; }
+trap 'drop python python-snap node rust table table-snap python-ready node-ready; rm -rf "$work"' EXIT
+
+make() { # NAME RUNTIME HANDLER EXAMPLE MEMORY MORE…: a function bench-NAME, waited for
+    local name=bench-$1 runtime=$2 handler=$3 example=$4 memory=$5 state; shift 5
+    drop "${name#bench-}"
+    if [ "$example" = bare ]; then
+        # Built beforehand, in examples/bare: cargo build --release --target x86_64-unknown-linux-musl
+        cp "${BOOTSTRAP:-$here/examples/bare/target/x86_64-unknown-linux-musl/release/bootstrap}" "$work/bootstrap"
+        (cd "$work" && zip -q bare.zip bootstrap)
+    else
+        (cd "$here/examples/$example" && zip -q "$work/$example.zip" ./*)
+    fi
+    aws lambda create-function --function-name "$name" --runtime "$runtime" --handler "$handler" --timeout 60 \
+        --role arn:aws:iam::000000000000:role/none --zip-file "fileb://$work/$example.zip" --memory-size "$memory" "$@" > /dev/null
+    for _ in $(seq 300); do
+        state=$(aws lambda get-function-configuration --function-name "$name" | jq -r .State)
+        [ "$state" = Pending ] || break
+        sleep 0.5
+    done
+    [ "$state" = Active ] || { echo "$name is $state" >&2; exit 1; }
+}
+python="python3.13 app.handler python 256" node="nodejs22.x index.handler node 256" table="python3.13 app.handler heavy 512"
+
+row() { # LABEL FILE COLUMN: median, p95 and most of a column of numbers
+    sort -n -k"$3,$3" "$2" | awk -v l="$1" -v c="$3" '{ v[NR] = $c } END { printf "  %-22s %9d %9.0f %9.0f %9.0f\n", l, NR, v[int((NR + 1) / 2)], v[int(NR * .95 + .999)], v[NR] }'
+}
+title() { printf '\n## %s\n  %-22s %9s %9s %9s %9s\n' "$1" ms count p50 p95 max; }
+
+cold() {
+    for n in $(seq "$cold"); do
+        for kind in python node; do
+            # shellcheck disable=SC2086
+            make "$kind" ${!kind} $snap --tags mayfly:repeats-randomness=accepted
+            aws lambda get-function --function-name "bench-$kind" |
+                jq -r '.Mayfly.Steps | "\(.image_ms + .boot_ms + .code_ms + .init_ms) \(.image_ms) \(.boot_ms) \(.init_ms)"' >> "$work/cold.$kind"
+        done
+    done
+    title "cold: no point to start from"
+    for kind in python node; do
+        row "$kind, whole" "$work/cold.$kind" 1
+        row "  disk of the image" "$work/cold.$kind" 2
+        row "  boot" "$work/cold.$kind" 3
+        row "  start of the function" "$work/cold.$kind" 4
+    done
+}
+# shellcheck disable=SC2086
+turns() {
+    make rust provided.al2023 bootstrap bare 256 $snap; make python $python; make python-snap $python $snap; make node $node
+    printf '\n## turns: no fork waiting\n'
+    "$here/bench/run.sh" "$rounds" 0 bench-rust bench-python bench-python-snap bench-node
+}
+# shellcheck disable=SC2086
+heavy() {
+    make table $table; make table-snap $table $snap
+    printf '\n## heavy: a function that loads a table first\n'
+    "$here/bench/run.sh" "$rounds" 0 bench-table bench-table-snap
+}
+# shellcheck disable=SC2086
+standby() {
+    make python-ready $python --tags mayfly:standby=1; make node-ready $node --tags mayfly:standby=1
+    sleep 6
+    printf '\n## standby: a fork waiting\n'
+    "$here/bench/run.sh" "$rounds" 2 bench-python-ready bench-node-ready
+}
+# shellcheck disable=SC2086
+burst() {
+    make python $python
+    for _ in $(seq "$bursts"); do
+        for many in 1 2 4 8; do
+            for n in $(seq "$many"); do
+                curl -s --noproxy '*' -o /dev/null -w '%{http_code} %{time_total}\n' "$base/_/bench-python/" > "$work/one.$n" &
+            done
+            wait
+            cat "$work"/one.* | awk '{ print ($1 == 200), $2 * 1000 }' >> "$work/burst.$many"
+            rm "$work"/one.*
+            sleep 1
+        done
+    done
+    title "burst: requests at once, no fork waiting"
+    for many in 1 2 4 8; do row "$many at once" "$work/burst.$many" 2; done
+    echo "  failed: $(cat "$work"/burst.* | awk '$1 != 1' | wc -l)"
+}
+
+[ $# -gt 0 ] || set -- cold turns heavy standby burst
+for part; do "$part"; done
