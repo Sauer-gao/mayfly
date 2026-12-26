@@ -170,7 +170,7 @@ milliseconds, and [bench/results.txt](bench/results.txt) is its whole output. Ru
 gets one of its own, so compare within a table and not between them: the times without a point are from a Xeon Platinum
 8573C, those about the rehearsal and the page faults from EPYC 9V74s, and the rest from EPYC 7763s. virtax's own figure
 for starting from a point on server hardware is 0.09 s. I have not run mayfly on bare metal. On my laptop, with eight
-processors and 5 GB for virtax but one more level of virtualization, a fork took 1.6 s in an earlier version
+processors and 5 GB for virtax but one more level of virtualization, a fork took 1.7 s in an earlier version
 ([bench/results-laptop.txt](bench/results-laptop.txt)).
 
 What a request to a small function waits for:
