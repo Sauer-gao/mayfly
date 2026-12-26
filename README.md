@@ -80,10 +80,11 @@ There are two choices to make for a function, and they are independent.
 `--tags mayfly:standby=N` keeps N forks ready ahead of requests, each still for one request only. `mayfly:standby=1-8`
 keeps one, and up to eight while requests come fast: as many as come while a fork is made, and some to spare.
 
-**Many requests at once** take turns. Starting a machine is work for a processor, and eight started together are all
-late, so mayfly starts four at a time (`--starting`). What is made goes to the request that has waited longest,
-whichever it was ordered for. A start that takes over five seconds gives its turn away, so a function that is slow to
-start does not hold up the others.
+**Many requests at once** take turns: mayfly starts at most four machines at a time (`--starting`), so many requests
+make a queue, and not many machines that are all half started. For eight requests at once the number matters little:
+starting 1, 2, 4 or 8 at a time, half of them were answered within 1.3, 0.8, 1.0 and 1.0 s. What is made goes to the
+request that has waited longest, whichever it was ordered for. A start that takes over five seconds gives its turn away,
+so a function that is slow to start does not hold up the others.
 
 With SnapStart, the function is captured while it waits in `GET /invocation/next`. That is a TCP connection inside the
 machine, to a server inside the same machine, so both ends of it are in the snapshot and the connection still works in
@@ -160,66 +161,89 @@ packets, and mayfly does not.
 
 ## What it measures
 
-**These times are from a laptop, three levels of virtualization deep** (virtax's machines, in a QEMU machine, in WSL 2,
-on Windows). Read them against each other, not as what virtax can do: virtax's own figure for starting from a point on
-server hardware is 0.09 s. I have not run mayfly on bare metal.
-
-`bench/all.sh` makes the functions, measures everything below, and removes them again. All times are in milliseconds.
-[bench/results.txt](bench/results.txt) is the whole output of the run these are from.
+Every push measures mayfly on GitHub's free runners: four processors, 15 GB, and virtax's machines inside a machine that
+is virtual itself. All of this is from [one run](https://github.com/Sauer-gao/mayfly/actions/runs/51833245124), in
+milliseconds, and [bench/results.txt](bench/results.txt) is its whole output. Runners are not all alike, and each part
+gets one of its own, so compare within a table and not between them. virtax's own figure for starting from a point on
+server hardware is 0.09 s. I have not run mayfly on bare metal. On my laptop, one more level of virtualization deep, a
+fork took 1.6 s in an earlier version ([bench/results-laptop.txt](bench/results-laptop.txt)).
 
 What a request to a small function waits for:
 
 | | Python p50 | p95 | Node p50 | p95 | requests |
 |---|--:|--:|--:|--:|--:|
-| no point: boot the image, start the function | 5598 | 7218 | 7130 | 7953 | 8 |
-| a fork of the point | 1673 | 2021 | 2393 | 3328 | 20 |
-| a fork of the point, SnapStart | 1641 | 1947 | | | 20 |
-| a fork on standby | **39** | 120 | **106** | 432 | 20 |
+| no point: boot the image, start the function | 27912 | 29745 | 21988 | 23491 | 8 |
+| a fork of the point | **306** | 325 | **473** | 516 | 20 |
+| a fork of the point, SnapStart | 256 | 298 | | | 20 |
+| a fork on standby | **23** | 27 | **61** | 81 | 20 |
 
-The first row leaves out the function's answer; the others are the whole request, as `curl` sees it. The highest Node
-times on standby are requests that came before the next fork was ready.
+The first row leaves out the function's answer, and most of it is virtax making a disk of the image: 26 of Python's 28
+seconds. The others are the whole request, as `curl` sees it. A function in Rust with nothing but its standard library
+takes 165 from a fork with SnapStart.
+
+What it saves to start the function once before its point is taken:
+
+| | Python p50 | p95 | Node p50 | p95 | requests |
+|---|--:|--:|--:|--:|--:|
+| one at a time, rehearsed | **290** | 313 | **452** | 467 | 20 |
+| not rehearsed | 437 | 502 | 548 | 782 | 20 |
+| eight at once, rehearsed | 779 | 1342 | 1098 | 1765 | 40 |
+| not rehearsed | 846 | 1446 | 1250 | 2073 | 40 |
 
 A function that is slow to start, because it loads a table of 600,000 rows first, 20 requests each:
 
 | | p50 | p95 | of it, starting the function | in the function |
 |---|--:|--:|--:|--:|
-| a fork of the point | 4201 | 5828 | 3219 | 11 |
-| a fork of the point, SnapStart | **1852** | 2363 | 0 | 787 |
+| a fork of the point | 2242 | 2386 | 2020 | 3 |
+| a fork of the point, SnapStart | **277** | 339 | 0 | 76 |
 
 Several requests at once, to the small Python function, with no fork waiting. None of them failed:
 
 | at once | p50 | p95 | requests |
 |--:|--:|--:|--:|
-| 1 | 1587 | 1961 | 5 |
-| 2 | 2003 | 2712 | 10 |
-| 4 | 4144 | 4494 | 20 |
-| 8 | 6834 | 8208 | 40 |
+| 1 | 342 | 388 | 5 |
+| 2 | 372 | 439 | 10 |
+| 4 | 631 | 734 | 20 |
+| 8 | 981 | 1418 | 40 |
 
-It does not scale well here. Each request starts a machine, and eight of them share a laptop's processor.
+A steady stream of them, each sent when it is due, whether or not the ones before are answered, for 15 seconds:
 
-Most of a fork's time is page faults: its memory is fetched as it is touched, and under this much nesting each fault
-costs 0.2 to 0.3 ms (`bench/faults.sh`, as root on the worker). On [a runner of
-GitHub's](https://github.com/Sauer-gao/mayfly/actions/runs/51820356859) the faults are within 6 % of these, and the
-exits 14 to 37 % fewer:
+| requests a second | a machine made for each, p50 | p95 | `mayfly:standby=1-8`, p50 | p95 |
+|--:|--:|--:|--:|--:|
+| 1 | 316 | 389 | 24 | 32 |
+| 2 | 315 | 398 | 22 | 27 |
+| 4 | 388 | 497 | 26 | 82 |
+| 5 | 627 | 874 | 123 | 254 |
+| 6 | 1696 | 3407 | 1199 | 2330 |
+| 8 | 4147 | 5720, and 15 of 120 turned away | 3822 | 6240, and 15 of 120 turned away |
+
+**So four processors keep up with about five new machines a second.** Beyond that the queue grows, standby or not, and
+while 32 requests are at work or waiting (`--most`), one more is turned away with `429`, as on Lambda. This was one of
+the slower runners; [a faster one](https://github.com/Sauer-gao/mayfly/actions/runs/51829561397) kept up with six.
+
+Much of a fork's time is page faults: its memory is fetched as it is touched. `bench/faults.sh` has KVM count them, as
+root on the worker. On three kinds of runner and on my laptop the faults of a function were within a tenth of each
+other. What one costs is another matter:
 
 | one request of | page faults | exits |
 |---|--:|--:|
-| Rust, standard library only, SnapStart | 3,708 | 5,741 |
-| Python | 8,903 | 13,452 |
-| Python, SnapStart | 6,937 | 11,714 |
-| Node | 13,966 | 19,407 |
-| Python with the table | 18,851 | 30,680 |
-| the same, SnapStart | 6,761 | 10,495 |
+| Rust, standard library only, SnapStart | 3,560 | 4,074 |
+| Python | 8,219 | 9,174 |
+| Python, SnapStart | 6,534 | 7,235 |
+| Node | 13,597 | 14,881 |
+| Python with the table | 17,788 | 23,294 |
+| the same, SnapStart | 6,679 | 7,401 |
 
 What I take from it:
 
-- **What SnapStart saves depends on the computer.** It spares a request the start of its function, and charges it the
-  faults of a memory that is not there yet. On this laptop, where faults are dear, a small function gains nothing. On
-  [a runner of GitHub's](https://github.com/Sauer-gao/mayfly/actions/runs/51820356859) it goes from 460 to 340 ms, and
-  the one with the table from 2264 to 268.
-- **A fork on standby beats both**, 39 ms against 1.6 s for one that has to be made, because it has started and its
-  memory is warm. It costs the memory of an idle machine, and helps only as long as requests come slower than forks are
-  made.
+- **The disk was the enemy.** Before there were rehearsals, the same function took 0.3 s in one minute and 1.4 s in the
+  next, because every fork read the runtime from a disk of its own, and a runner's disk is not always quick. A function
+  that only shared the computer with such forks was held up too. Now a fork finds those files in its memory.
+- **SnapStart is for functions that are slow to start.** It spares a request that start, and charges it the faults of a
+  memory that is not there yet: this small function answers in 5 ms after a start of its own, and in 84 without one.
+  So SnapStart gains it 50 ms, and the function with the table two seconds.
+- **A fork on standby beats both**, 23 ms against 306 for one that has to be made, because it has started and its memory
+  is warm. It costs the memory of an idle machine, and helps only as long as requests come slower than forks are made.
 
 ## Randomness, and why SnapStart is not the default
 
@@ -315,7 +339,7 @@ nobody has to sign for those. Every answer names the machine it came from in `x-
 - One daemon for a cluster. A daemon that starts removes the machines another left behind, and would take a second
   one's for such.
 - Java, .NET and Ruby map to AWS's images, but I have not tried them. Neither have I tried ARM, a cluster of more than
-  one worker, or more than eight requests at once.
+  one worker, or more than eight requests a second.
 
 ## What is new
 
