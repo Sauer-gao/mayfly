@@ -1,4 +1,5 @@
-# bench/all.sh on 26 December 2026: a laptop, three levels of virtualization deep, 8 processors and 5 GB for virtax
+# bench/all.sh on 26 December 2026: a laptop, three levels of virtualization deep, 8 processors and 5 GB for virtax.
+# This is an early version of mayfly, before functions were rehearsed and machines were started in turn.
 
 ## cold: no point to start from
   ms                         count       p50       p95       max
@@ -75,3 +76,12 @@ bench-node-ready: 20 requests, 0 failed
   4 at once                     20      4144      4494      4588
   8 at once                     40      6834      8208      8861
   failed: 0
+
+## faults: what KVM did for one request
+a request of          page faults        exits
+bench-rust                   3708         5741
+bench-python                 8903        13452
+bench-python-snap            6937        11714
+bench-node                  13966        19407
+bench-table                 18851        30680
+bench-table-snap             6761        10495

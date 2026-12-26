@@ -15,7 +15,10 @@ machine from the function's snapshot, hands it that one request, and destroys it
 
 Do not take my word for it: [every push](https://github.com/Sauer-gao/mayfly/actions/workflows/live.yml) installs virtax
 on one of GitHub's free runners, runs all the tests against it and measures it. The results are the summary of the run,
-which GitHub shows to those who are signed in.
+which GitHub shows to those who are signed in. In [the one the numbers here are
+from](https://github.com/Sauer-gao/mayfly/actions/runs/51833245124), on four processors of an AMD EPYC 7763, a small
+Python function answered in **0.31 s** when a machine had to be made for the request, and in **23 ms** when one was
+waiting. [More of that below](#what-it-measures).
 [ci/cluster.sh](ci/cluster.sh) does the same to any Ubuntu 26.04 with KVM that you can throw away.
 
 Here it is running, in a minute and a half, without sound:
@@ -164,9 +167,11 @@ packets, and mayfly does not.
 Every push measures mayfly on GitHub's free runners: four processors, 15 GB, and virtax's machines inside a machine that
 is virtual itself. All of this is from [one run](https://github.com/Sauer-gao/mayfly/actions/runs/51833245124), in
 milliseconds, and [bench/results.txt](bench/results.txt) is its whole output. Runners are not all alike, and each part
-gets one of its own, so compare within a table and not between them. virtax's own figure for starting from a point on
-server hardware is 0.09 s. I have not run mayfly on bare metal. On my laptop, one more level of virtualization deep, a
-fork took 1.6 s in an earlier version ([bench/results-laptop.txt](bench/results-laptop.txt)).
+gets one of its own, so compare within a table and not between them: the times without a point are from a Xeon Platinum
+8573C, those about the rehearsal and the page faults from EPYC 9V74s, and the rest from EPYC 7763s. virtax's own figure
+for starting from a point on server hardware is 0.09 s. I have not run mayfly on bare metal. On my laptop, with eight
+processors and 5 GB for virtax but one more level of virtualization, a fork took 1.6 s in an earlier version
+([bench/results-laptop.txt](bench/results-laptop.txt)).
 
 What a request to a small function waits for:
 
@@ -222,8 +227,9 @@ while 32 requests are at work or waiting (`--most`), one more is turned away wit
 the slower runners; [a faster one](https://github.com/Sauer-gao/mayfly/actions/runs/51829561397) kept up with six.
 
 Much of a fork's time is page faults: its memory is fetched as it is touched. `bench/faults.sh` has KVM count them, as
-root on the worker. On three kinds of runner and on my laptop the faults of a function were within a tenth of each
-other. What one costs is another matter:
+root on the worker. How many there are hardly depends on the computer, but the number of exits does:
+in the version before the rehearsals [a runner](https://github.com/Sauer-gao/mayfly/actions/runs/51829561397) was within
+6 % of my laptop in faults, and had 20 to 39 % fewer exits. Of the present version, on a runner:
 
 | one request of | page faults | exits |
 |---|--:|--:|
