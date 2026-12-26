@@ -23,7 +23,7 @@ waiting. [More of that below](#what-it-measures).
 
 Here it is running, in a minute and a half, without sound:
 
-https://github.com/user-attachments/assets/5537839c-9757-461d-95a9-9f3d265d373b
+https://github.com/user-attachments/assets/1eb61746-fce5-4339-b179-aa79c43396c2
 
 ```console
 $ export AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9000
