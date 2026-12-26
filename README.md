@@ -5,8 +5,8 @@
 An endpoint on [virtax](https://virtax.dev) that speaks a part of AWS Lambda's API, and in which **every request gets a
 machine of its own**. It is not made by, or affiliated with, Amazon Web Services.
 
-You deploy with the AWS CLI you already have. For each request mayfly forks a virtual machine from the function's
-snapshot, hands it that one request, and destroys it. Two things follow:
+You deploy with the AWS CLI you already have, with boto3 or with Terraform. For each request mayfly forks a virtual
+machine from the function's snapshot, hands it that one request, and destroys it. Two things follow:
 
 - The next request cannot find a file, a global variable or a process that the last one left, because the machine it ran
   in is gone.
